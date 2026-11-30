@@ -17,10 +17,16 @@ export default function Sales({ onLogout }) {
   const [saving, setSaving] = useState(false)
   const [pending, setPending] = useState(0)
   const [online, setOnline] = useState(navigator.onLine)
+  const [reserved, setReserved] = useState({}) // كميات في فواتير لم تُرفع بعد
+  const [warn, setWarn] = useState('')
 
   async function sync() {
     setPending(await flushQueue())
     setProducts(await loadProducts())
+    // الكميات المحجوزة في فواتير بانتظار الرفع (حتى لا تُباع مرتين بدون إنترنت)
+    const m = {}
+    ;(await getQueue()).forEach(sale => (sale.items || []).forEach(i => { m[i.product_id] = (m[i.product_id] || 0) + Number(i.qty) }))
+    setReserved(m)
   }
 
   useEffect(() => {
@@ -42,19 +48,32 @@ export default function Sales({ onLogout }) {
   const total = lines.reduce((s, l) => s + l.qty * (Number(l.price) || 0), 0)
 
   // إضافة المنتج مرة ثانية تزيد الكمية فقط ولا تلغي السعر المعدّل
+  // المتوفر للبيع = مخزون المنتج − الكميات المحجوزة في فواتير بانتظار الرفع
+  const stockOf = p => (p && p.stock != null && p.stock !== '' ? Number(p.stock) - (reserved[p.id] || 0) : Infinity)
+  const note = t => { setWarn(t); setTimeout(() => setWarn(''), 5000) }
+
   const add = p => {
+    const have = stockOf(p), inCart = cart[p.id]?.qty || 0
+    if (have <= 0) return note(`«${p.name}» نفدت كميته، لا يمكن بيعه حتى يتم تجديد الكمية.`)
+    if (inCart + 1 > have) return note(`المتوفر من «${p.name}» ${have} فقط.`)
     setCart(c => ({ ...c, [p.id]: c[p.id] ? { ...c[p.id], qty: c[p.id].qty + 1 } : { ...p, qty: 1 } }))
     setQ('')
   }
-  const setQty = (id, qty) => setCart(c => {
-    const n = { ...c }
-    if (qty <= 0) delete n[id]; else n[id] = { ...n[id], qty }
-    return n
-  })
+  const setQty = (id, qty) => {
+    const p = products.find(x => x.id === id), have = stockOf(p)
+    if (qty > have) { note(`المتوفر من «${p?.name}» ${have} فقط.`); qty = have }
+    setCart(c => {
+      const n = { ...c }
+      if (qty <= 0) delete n[id]; else n[id] = { ...n[id], qty }
+      return n
+    })
+  }
   const setPrice = (id, price) => setCart(c => ({ ...c, [id]: { ...c[id], price: price === '' ? '' : Number(price) } }))
 
   async function save() {
     if (saving || !lines.length || lines.some(l => l.price === '')) return
+    const over = lines.find(l => l.qty > stockOf(products.find(x => x.id === l.id)))
+    if (over) return note(`الكمية المطلوبة من «${over.name}» أكبر من المتوفر. عدّلها أو جدّد الكمية أولاً.`)
     setSaving(true)
     await enqueueSale({
       id: crypto.randomUUID(),
@@ -81,11 +100,12 @@ export default function Sales({ onLogout }) {
 
       <input className="search" placeholder="ابحث بالكود أو اسم المنتج" value={q} onChange={e => setQ(e.target.value)} />
       {results.map(p => (
-        <button key={p.id} className="result" onClick={() => add(p)}>
+        <button key={p.id} className="result" style={{ opacity: stockOf(p) <= 0 ? 0.5 : 1 }} onClick={() => add(p)}>
           <span>{p.name} <small>{p.code}</small></span>
-          <span>{p.price} ₪</span>
+          <span>{p.price} ₪{Number.isFinite(stockOf(p)) && (stockOf(p) <= 0 ? ' · نفدت' : ` · متوفر ${stockOf(p)}`)}</span>
         </button>
       ))}
+      {warn && <p className="error">{warn}</p>}
 
       <section className="cart">
         {lines.map(l => (

@@ -43,8 +43,8 @@ export default function Workers() {
 
   const say = (type, text) => { setMsg({ type, text }); setTimeout(() => setMsg({ type: '', text: '' }), 6000) }
   const closed = Object.fromEntries(pay.map(p => [p.worker_id, p]))
-  const stoppedBefore = w => w.active === false && !(w.stopped_at && w.stopped_at >= from)
-  const visible = workers.filter(w => showStopped || !stoppedBefore(w))
+  // العمال الموقوفون (المؤرشفون) لا يظهرون ولا يُحتسب راتبهم، إلا عند «إظهار الموقوفين» للاطلاع فقط
+  const visible = workers.filter(w => w.active !== false || showStopped)
 
   // الحساب الحي لكل عامل (قبل الإغلاق)
   const calc = w => {
@@ -59,7 +59,6 @@ export default function Workers() {
   }
 
   const pending = visible.filter(w => w.active !== false && !closed[w.id] && (!w.started_on || w.started_on <= to))
-    .concat(visible.filter(w => w.active === false && !closed[w.id] && w.stopped_at && w.stopped_at >= from))
   const pendingSum = pending.reduce((s, w) => s + calc(w).earned, 0)
   const closedSum = pay.reduce((s, p) => s + Number(p.earned), 0)
 
@@ -113,7 +112,7 @@ export default function Workers() {
   }
 
   async function stopWorker(w) {
-    if (!confirm(`تحذير: سيتم إيقاف العامل «${w.name}» ويختفي من القائمة.\nسجلاته (الحضور والسلف والرواتب المغلقة) تبقى محفوظة، ويمكنك إعادة تفعيله لاحقاً.\n\nهل أنت متأكد؟`)) return
+    if (!confirm(`تحذير: سيتم إيقاف العامل «${w.name}» ويختفي من القائمة، ولن يُحتسب راتبه بعد الآن.\nإذا كان له راتب مستحق لهذا الأسبوع فأغلق الأسبوع أولاً ثم أوقفه.\nسجلاته القديمة (الحضور والسلف والرواتب المغلقة) تبقى محفوظة، ويمكنك إعادة تفعيله لاحقاً.\n\nهل أنت متأكد؟`)) return
     const { error } = await supabase.from('workers').update({ active: false, stopped_at: fmt(new Date()) }).eq('id', w.id)
     if (error) return say('error', 'تعذر إيقاف العامل. تأكد من تشغيل ملف store_full_setup.sql.')
     say('ok', `تم إيقاف ${w.name}`); load()
@@ -134,8 +133,8 @@ export default function Workers() {
       '\nبعد الإغلاق لا يمكن تعديل الحضور والسلف إلا بإعادة فتح الأسبوع. متابعة؟')
     if (!ok) return
     const { error } = await supabase.rpc('close_week', { p_week_start: from })
-    if (error) return say('error', 'تعذر إغلاق الأسبوع. تأكد من تشغيل ملف store_full_setup.sql.')
-    say('ok', 'تم إغلاق الأسبوع وخصم الرواتب من الأرباح'); load()
+    if (error) return say('error', `تعذر إغلاق الأسبوع: ${error.message || ''} (تأكد من تشغيل ملف store_full_setup.sql في Supabase)`)
+    say('ok', 'تم إغلاق الأسبوع وخصم الرواتب من الأرباح. تظهر في «الرئيسية» ضمن الشهر، أو ضمن «الأسبوع الماضي» بعد انتهاء الأسبوع.'); load()
   }
   async function reopenWeek() {
     if (!confirm(`إعادة فتح أسبوع ${from} إلى ${to}؟\nسيُلغى خصم رواتبه من الأرباح حتى تغلقه مرة أخرى.`)) return
@@ -177,7 +176,7 @@ export default function Workers() {
         return (
           <section key={w.id} className={'cart worker' + (isStopped ? ' stopped' : '')}>
             <div className="row2">
-              <b>{w.name} {isStopped && <small className="sub">(موقوف)</small>} {locked && <small className="pos">(الأسبوع مغلق)</small>}</b>
+              <b>{w.name} {isStopped && <small className="sub">(موقوف — لا يُحتسب راتبه)</small>} {locked && <small className="pos">(الأسبوع مغلق)</small>}</b>
               <small>راتب أسبوعي {m2(w.weekly_salary)}</small>
             </div>
 

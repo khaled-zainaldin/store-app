@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { supabase } from './lib/supabase'
 import { fmt } from './lib/dates'
 import SupplierInvoiceForm from './SupplierInvoiceForm.jsx'
-import { buildFullReport } from './lib/reports'
+import { buildFullReport, cleanText } from './lib/reports'
 
 const empty = () => ({ kind: 'expense', place: 'shop', who: '', reason: '', amount: '', day: fmt(new Date()) })
 
@@ -19,7 +19,7 @@ export default function Expenses() {
 
   async function add(e) {
     e.preventDefault()
-    await supabase.from('expenses').insert({ ...f, amount: Number(f.amount) })
+    await supabase.from('expenses').insert({ ...f, who: cleanText(f.who), reason: cleanText(f.reason), amount: Number(f.amount) })
     setF(empty()); load()
   }
   const del = async id => { if (confirm('حذف هذا السجل؟')) { await supabase.from('expenses').delete().eq('id', id); load() } }
@@ -47,7 +47,8 @@ export default function Expenses() {
           <form className="meta" onSubmit={add}>
             <select {...bind('kind')}><option value="expense">مصروف (كهرباء، تصليحات…)</option><option value="purchase">مشتريات</option></select>
             <select {...bind('place')}><option value="shop">المحل</option><option value="home">البيت</option></select>
-            <input placeholder="اسم الشخص الذي صرف" required {...bind('who')} />
+            <datalist id="whos">{[...new Set(rows.map(r => cleanText(r.who)))].map(w => <option key={w} value={w} />)}</datalist>
+            <input placeholder="اسم الشخص الذي صرف" list="whos" required {...bind('who')} />
             <input placeholder="سبب الصرف" required {...bind('reason')} />
             <input placeholder="المبلغ" type="number" step="0.01" min="0" required {...bind('amount')} />
             <input type="date" required {...bind('day')} />

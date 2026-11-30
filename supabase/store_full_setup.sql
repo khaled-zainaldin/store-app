@@ -217,6 +217,16 @@ update expenses e set amount = s.total from supplier_invoices s where e.invoice_
 -- 2) الدوال
 ---------------------------------------------------------------
 
+-- توحيد كتابة الأسماء للمقارنة: يزيل المسافات الزائدة والتشكيل، ويوحّد (أ إ آ ← ا) و(ى ← ي) و(ة ← ه)
+create or replace function norm_name(t text) returns text
+language sql immutable
+set search_path = public as $$
+  select lower(translate(
+    regexp_replace(trim(coalesce(t, '')), '\s+', ' ', 'g'),
+    'أإآٱىة' || chr(1611) || chr(1612) || chr(1613) || chr(1614) || chr(1615) || chr(1616) || chr(1617) || chr(1618) || chr(1600),
+    'اااايه'))
+$$;
+
 -- تسجيل بيع: لا يتكرر لو انرسل مرتين، ويسجّل الزبون حتى لو أُدخل الرقم فقط، ويثبّت تكلفة القطعة وقت البيع
 create or replace function submit_sale(payload jsonb) returns void
 language plpgsql security definer
@@ -259,9 +269,13 @@ declare
   inv uuid; it jsonb; pid uuid; v_name text; v_code text; v_day date;
   v_qty numeric; v_line numeric; v_unit numeric; v_net numeric;
   v_sub numeric; v_disc numeric; v_factor numeric; v_total numeric;
-  o_cost numeric; o_price numeric; o_stock numeric; v_new numeric;
+  o_cost numeric; o_price numeric; o_stock numeric; v_new numeric; v_company text;
 begin
   if not is_admin() then raise exception 'admin only'; end if;
+  -- اسم الشركة: إن وُجدت شركة بنفس الاسم (مع اختلاف مسافات/همزة) نستعمل كتابتها السابقة حتى لا تتكرر
+  select company into v_company from supplier_invoices
+    where norm_name(company) = norm_name(payload->>'company') order by day desc, id limit 1;
+  v_company := coalesce(v_company, regexp_replace(trim(payload->>'company'), '\s+', ' ', 'g'));
   v_day := coalesce(nullif(payload->>'day','')::date, current_date);
 
   select coalesce(sum(coalesce((e->>'line_total')::numeric, (e->>'qty')::numeric * (e->>'buy_price')::numeric)), 0)
@@ -273,7 +287,7 @@ begin
   v_total  := v_sub - v_disc;
 
   insert into supplier_invoices(company, day, total, subtotal, discount, supplier_phone)
-  values (trim(payload->>'company'), v_day, v_total, v_sub, v_disc, nullif(trim(coalesce(payload->>'phone','')), ''))
+  values (v_company, v_day, v_total, v_sub, v_disc, nullif(trim(coalesce(payload->>'phone','')), ''))
   returning id into inv;
 
   for it in select * from jsonb_array_elements(payload->'items') loop
@@ -307,7 +321,7 @@ begin
   end loop;
 
   insert into expenses(kind, place, who, reason, amount, day, invoice_id)
-  values ('purchase', 'shop', trim(payload->>'company'), 'فاتورة تاجر', v_total, v_day, inv);
+  values ('purchase', 'shop', v_company, 'فاتورة تاجر', v_total, v_day, inv);
 
   return jsonb_build_object('id', inv, 'total', v_total, 'subtotal', v_sub, 'discount', v_disc);
 end $$;
@@ -391,7 +405,7 @@ declare
 begin
   if not is_admin() then raise exception 'غير مسموح'; end if;
   for w in select * from workers
-           where (active or (stopped_at is not null and stopped_at >= p_week_start))
+           where active   -- الموقوفون (المؤرشفون) لا يُحتسب راتبهم
              and (started_on is null or started_on <= v_end)
   loop
     continue when exists (select 1 from worker_payroll where worker_id = w.id and week_start = p_week_start);
@@ -572,8 +586,20 @@ set search_path = public as $$
 begin
   if not is_admin() then raise exception 'غير مسموح'; end if;
   update supplier_invoices set supplier_phone = nullif(trim(coalesce(p_phone, '')), '')
-   where company = p_company;
+   where norm_name(company) = norm_name(p_company);
 end $$;
+
+-- توحيد أسماء التجار الموجودة (مرة واحدة، آمن للتكرار): تُجمع الكتابات المختلفة للشركة تحت أكثر كتابة استعمالاً
+with c as (
+  select norm_name(company) k, regexp_replace(trim(company), '\s+', ' ', 'g') spelling, count(*) n, max(day) d
+  from supplier_invoices group by 1, 2
+), pick as (
+  select distinct on (k) k, spelling as canon from c order by k, n desc, d desc
+)
+update supplier_invoices s set company = p.canon
+from pick p
+where norm_name(s.company) = p.k and s.company <> p.canon;
+update expenses e set who = s.company from supplier_invoices s where e.invoice_id = s.id and e.who <> s.company;
 
 ---------------------------------------------------------------
 -- 3) العروض (Views)

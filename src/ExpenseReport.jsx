@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { supabase } from './lib/supabase'
 import { fmt, weekStart } from './lib/dates'
 import { Bars, groupSum } from './Charts.jsx'
-import { loadPeriod, buildFullReport } from './lib/reports'
+import { loadPeriod, buildFullReport, groupSumNorm, compareSpenders, isInvoiceExpense } from './lib/reports'
 
 const today = () => fmt(new Date())
 const RANGES = {
@@ -42,6 +42,8 @@ export default function ExpenseReport() {
   const by = (f, v) => rows.filter(f).reduce((s, r) => s + Number(r.amount), 0)
   const amt = r => Number(r.amount)
   const sm = data?.sm
+  const cmp = data ? compareSpenders(data.expenses, data.invoices) : null
+  const pct = v => (cmp && cmp.total > 0 ? ((v / cmp.total) * 100).toFixed(1) : '0.0')
 
   return (
     <div className="app">
@@ -81,9 +83,27 @@ export default function ExpenseReport() {
       <section className="card"><h3>حسب النوع والمكان</h3>
         <Bars items={groupSum(rows, r => `${KIND[r.kind]} — ${PLACE[r.place]}`, amt)} /></section>
       <section className="card"><h3>حسب الشخص الذي صرف</h3>
-        <Bars items={groupSum(rows, r => r.who, amt)} /></section>
+        <Bars items={groupSumNorm(rows.filter(r => !isInvoiceExpense(r)), r => r.who, amt)} />
+        <p className="sub">لا تشمل فواتير التجار، فهي في بطاقة مستقلة.</p></section>
+      {cmp && (
+        <section className="card"><h3>فواتير التجار (بعد الخصم)</h3>
+          <Bars items={cmp.suppliers.map(x => ({ label: x.label, value: x.value }))} /></section>
+      )}
+      {cmp && cmp.all.length > 0 && (
+        <section className="card"><h3>مقارنة بين الأشخاص والتجار</h3>
+          <div className="row2"><span>إجمالي صرف الأشخاص</span><b>{m2(cmp.peopleTotal)} ₪ · {pct(cmp.peopleTotal)}%</b></div>
+          <div className="row2"><span>إجمالي فواتير التجار</span><b>{m2(cmp.suppliersTotal)} ₪ · {pct(cmp.suppliersTotal)}%</b></div>
+          <hr />
+          {cmp.all.map(x => (
+            <div key={x.type + x.label} className="row2">
+              <span>{x.label} <small className="sub">({x.type} · {x.count} سجل)</small></span>
+              <b>{m2(x.value)} ₪ · {pct(x.value)}%</b>
+            </div>
+          ))}
+        </section>
+      )}
       <section className="card"><h3>حسب سبب الصرف</h3>
-        <Bars items={groupSum(rows, r => r.reason, amt).slice(0, 8)} /></section>
+        <Bars items={groupSumNorm(rows, r => r.reason, amt).slice(0, 8)} /></section>
 
       <section className="cart">
         {rows.map(r => (

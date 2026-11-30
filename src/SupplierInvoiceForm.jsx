@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from './lib/supabase'
 import { fmt } from './lib/dates'
+import { nameKey, cleanText } from './lib/reports'
 
 const line = () => ({ name: '', code: '', packs: '', pieces: '', buyPack: '', buyPiece: '', sellPiece: '' })
 const num = v => Number(v) || 0
@@ -25,9 +26,11 @@ export default function SupplierInvoiceForm() {
     setProducts(p.data || [])
     const m = new Map()
     ;(i.data || []).forEach(r => {
-      if (!m.has(r.company) || (!m.get(r.company) && r.supplier_phone)) m.set(r.company, r.supplier_phone || '')
+      const k = nameKey(r.company), cur = m.get(k)
+      if (!cur) m.set(k, { company: cleanText(r.company), phone: r.supplier_phone || '' })
+      else if (!cur.phone && r.supplier_phone) cur.phone = r.supplier_phone
     })
-    setCompanies([...m].map(([c, ph]) => ({ company: c, phone: ph })))
+    setCompanies([...m.values()])
   }
   useEffect(() => { load() }, [])
 
@@ -39,7 +42,7 @@ export default function SupplierInvoiceForm() {
 
   const pickCompany = v => {
     setCompany(v)
-    const hit = companies.find(c => c.company === v.trim())
+    const hit = companies.find(c => nameKey(c.company) === nameKey(v))
     if (hit) setPhone(hit.phone)
   }
 
@@ -85,7 +88,7 @@ export default function SupplierInvoiceForm() {
     setSaving(true); setMsg({ type: '', text: '' })
     const { data, error } = await supabase.rpc('add_supplier_invoice', {
       payload: {
-        company: company.trim(), day, discount: disc, phone: phone.trim(),
+        company: cleanText(company), day, discount: disc, phone: phone.trim(),
         items: lines.map(l => ({
           name: l.name, code: l.code, qty: pieces(l), buy_price: avgBuy(l),
           line_total: +cost(l).toFixed(4), sell_price: num(l.sellPiece)

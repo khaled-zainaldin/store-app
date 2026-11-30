@@ -18,6 +18,36 @@ export const itemProfit = i => n(i.qty) * (n(i.price) - costOf(i))
 export const saleProfit = s => sum(s.sale_items || [], itemProfit)
 export const returnProfit = r => sum(r.sale_return_items || [], itemProfit)
 
+// توحيد النصوص: يزيل المسافات الزائدة والتشكيل ويوحّد (أ إ آ → ا) و(ى → ي) و(ة → ه) حتى لا يتكرر نفس الشخص
+export const cleanText = s => String(s ?? '').replace(/\s+/g, ' ').trim()
+export const nameKey = s => cleanText(s).normalize('NFKC')
+  .replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase()
+export function groupSumNorm(rows, key, val) {
+  const m = new Map()
+  rows.forEach(r => {
+    const raw = cleanText(key(r)), k = nameKey(raw)
+    const g = m.get(k) || { value: 0, count: 0, labels: {} }
+    g.value += val(r); g.count += 1; g.labels[raw] = (g.labels[raw] || 0) + 1
+    m.set(k, g)
+  })
+  return [...m.values()]
+    .map(g => ({ label: Object.entries(g.labels).sort((a, b) => b[1] - a[1])[0][0], value: g.value, count: g.count }))
+    .sort((a, b) => b.value - a.value)
+}
+
+// سجل مصروف ناتج عن فاتورة تاجر (وليس صرفاً شخصياً)
+export const isInvoiceExpense = e => !!e.invoice_id || (e.kind === 'purchase' && e.reason === 'فاتورة تاجر')
+
+// مقارنة بين من قام بالصرف (أشخاص) وفواتير التجار (بعد الخصم) في نفس الفترة
+export function compareSpenders(expenses, invoices) {
+  const people = groupSumNorm(expenses.filter(e => !isInvoiceExpense(e)), e => e.who, e => Number(e.amount) || 0).map(x => ({ ...x, type: 'شخص' }))
+  const suppliers = groupSumNorm(invoices, v => v.company, v => Number(v.total) || 0).map(x => ({ ...x, type: 'تاجر' }))
+  const all = [...people, ...suppliers].sort((a, b) => b.value - a.value)
+  const peopleTotal = people.reduce((s, x) => s + x.value, 0)
+  const suppliersTotal = suppliers.reduce((s, x) => s + x.value, 0)
+  return { people, suppliers, all, peopleTotal, suppliersTotal, total: peopleTotal + suppliersTotal }
+}
+
 const parse = s => { const [y, m, d] = s.split('-').map(Number); return [y, m - 1, d] }
 const dayStart = s => { const [y, m, d] = parse(s); return new Date(y, m, d) }
 const nextDay = s => { const [y, m, d] = parse(s); return new Date(y, m, d + 1) }
@@ -94,6 +124,18 @@ export async function buildFullReport(from, to, preloaded) {
     ]
   }
 
+  const cmp = compareSpenders(d.expenses, d.invoices)
+  const pct = v => (cmp.total > 0 ? Math.round((v / cmp.total) * 1000) / 10 : 0)
+  const peopleSheet = {
+    name: 'مقارنة الأشخاص والتجار', widths: [12, 28, 14, 16, 12], money: [3],
+    rows: [['النوع', 'الاسم', 'عدد السجلات', 'الإجمالي', 'النسبة %'],
+      ...cmp.all.map(x => [x.type, x.label, x.count, x.value, pct(x.value)]),
+      [],
+      [{ v: 'إجمالي صرف الأشخاص', b: true }, '', '', B(cmp.peopleTotal), B(pct(cmp.peopleTotal), false)],
+      [{ v: 'إجمالي فواتير التجار', b: true }, '', '', B(cmp.suppliersTotal), B(pct(cmp.suppliersTotal), false)],
+      [{ v: 'المجموع', b: true }, '', '', B(cmp.total), B(cmp.total > 0 ? 100 : 0, false)]]
+  }
+
   const expRows = place => {
     const list = d.expenses.filter(e => e.place === place)
     return [
@@ -108,7 +150,7 @@ export async function buildFullReport(from, to, preloaded) {
   // ملخص كل تاجر
   const byCo = {}
   d.invoices.forEach(v => {
-    const g = (byCo[v.company] ??= { phone: '', count: 0, sub: 0, disc: 0, total: 0 })
+    const g = (byCo[nameKey(v.company)] ??= { name: cleanText(v.company), phone: '', count: 0, sub: 0, disc: 0, total: 0 })
     g.count += 1
     g.sub += n(v.subtotal) > 0 ? n(v.subtotal) : n(v.total) + n(v.discount)
     g.disc += n(v.discount)
@@ -120,15 +162,15 @@ export async function buildFullReport(from, to, preloaded) {
     name: 'ملخص التجار', widths: [28, 16, 12, 16, 14, 16], money: [3, 4, 5],
     rows: [
       ['التاجر', 'الهاتف', 'عدد الفواتير', 'إجمالي الأصناف', 'الخصم', 'الإجمالي بعد الخصم'],
-      ...coRows.map(([c, g]) => [c, g.phone, g.count, g.sub, g.disc, g.total]),
+      ...coRows.map(([, g]) => [g.name, g.phone, g.count, g.sub, g.disc, g.total]),
       [{ v: 'الإجمالي', b: true }, '', '', B(sum(coRows, ([, g]) => g.sub)), B(sum(coRows, ([, g]) => g.disc)), B(sum(coRows, ([, g]) => g.total))]
     ]
   }
   const invRows = [['التاجر', 'تاريخ الفاتورة', 'المنتج', 'الكمية (قطع)', 'سعر الشراء للقطعة', 'سعر البيع للقطعة', 'إجمالي السطر', 'إجمالي الفاتورة بعد الخصم']]
   d.invoices.slice().sort((x, y) => x.company.localeCompare(y.company, 'ar') || x.day.localeCompare(y.day)).forEach(v => {
     const items = v.supplier_invoice_items || []
-    if (!items.length) invRows.push([v.company, v.day, '', '', '', '', '', n(v.total)])
-    items.forEach((i, k) => invRows.push([v.company, v.day, i.product_name, n(i.qty), n(i.buy_price), n(i.sell_price), n(i.qty) * n(i.buy_price), k === 0 ? n(v.total) : '']))
+    if (!items.length) invRows.push([cleanText(v.company), v.day, '', '', '', '', '', n(v.total)])
+    items.forEach((i, k) => invRows.push([cleanText(v.company), v.day, i.product_name, n(i.qty), n(i.buy_price), n(i.sell_price), n(i.qty) * n(i.buy_price), k === 0 ? n(v.total) : '']))
   })
   const suppliersDet = { name: 'تفاصيل فواتير التجار', widths: [24, 14, 28, 14, 16, 16, 14, 18], money: [4, 5, 6, 7], rows: invRows }
 
@@ -156,6 +198,7 @@ export async function buildFullReport(from, to, preloaded) {
     summary,
     { name: 'مصاريف المحل', widths: [14, 12, 20, 32, 14], money: [4], rows: expRows('shop') },
     { name: 'مصاريف البيت', widths: [14, 12, 20, 32, 14], money: [4], rows: expRows('home') },
+    peopleSheet,
     suppliersSum,
     suppliersDet,
     { name: 'المبيعات', widths: [22, 20, 16, 16, 16, 16, 14], money: [5, 6], rows: salesRows },

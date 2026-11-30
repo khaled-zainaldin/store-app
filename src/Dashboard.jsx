@@ -7,6 +7,7 @@ import { Bars, Cols, groupSum } from './Charts.jsx'
 
 const startOf = p => {
   const n = new Date()
+  if (p === 'prev') return addDays(weekStart(n), -7)
   if (p === 'week') return weekStart(n)
   if (p === 'month') return new Date(n.getFullYear(), n.getMonth(), 1)
   return new Date(n.getFullYear(), n.getMonth(), n.getDate())
@@ -22,22 +23,28 @@ export default function Dashboard() {
   useEffect(() => {
     let off = false
     const s = startOf(p), sISO = s.toISOString(), sDay = fmt(s), today = fmt(new Date())
-    const lastWeek = fmt(addDays(weekStart(new Date()), -7))
+    const ws = weekStart(new Date()), isPrev = p === 'prev'
+    const lastWeek = fmt(addDays(ws, -7))
+    const eDay = isPrev ? fmt(addDays(ws, -1)) : today   // آخر يوم في الفترة (شامل)
+    const eISO = isPrev ? ws.toISOString() : null          // نهاية الفترة (غير شاملة)
+    const upTo = q => (eISO ? q.lt('created_at', eISO) : q)
     setD(null); setErr('')
     Promise.all([
-      fetchAll(() => supabase.from('sales').select('id,total,payment_method,created_at,sale_items(qty,price,cost,products(name,cost))').gte('created_at', sISO).order('created_at').order('id')),
-      fetchAll(() => supabase.from('expenses').select('id,kind,place,amount').gte('day', sDay).lte('day', today).order('id')),
+      fetchAll(() => upTo(supabase.from('sales').select('id,total,payment_method,created_at,sale_items(qty,price,cost,products(name,cost))').gte('created_at', sISO)).order('created_at').order('id')),
+      fetchAll(() => supabase.from('expenses').select('id,kind,place,amount').gte('day', sDay).lte('day', eDay).order('id')),
       fetchAll(() => supabase.from('products').select('id,name,stock,cost,price,archived').order('id')),
-      fetchAll(() => supabase.from('sale_returns').select('id,total,created_at,sale_return_items(qty,price,cost,products(cost))').gte('created_at', sISO).order('id')),
-      supabase.from('product_losses').select('qty,cost').gte('day', sDay).lte('day', today),
-      supabase.from('worker_payroll').select('earned').gte('week_end', sDay).lte('week_end', today),
+      fetchAll(() => upTo(supabase.from('sale_returns').select('id,total,created_at,sale_return_items(qty,price,cost,products(cost))').gte('created_at', sISO)).order('id')),
+      supabase.from('product_losses').select('qty,cost').gte('day', sDay).lte('day', eDay),
+      supabase.from('worker_payroll').select('earned,week_start,week_end').gte('week_end', sDay).lte('week_start', eDay),
       supabase.from('worker_payroll').select('id', { count: 'exact', head: true }).eq('week_start', lastWeek),
       supabase.from('workers').select('id', { count: 'exact', head: true }).eq('active', true)
     ]).then(([sales, exp, prodsAll, rets, lossRes, payRes, lastRes, wkRes]) => {
       if (off) return
       const prods = prodsAll.filter(x => !x.archived)
       const setupMissing = !!(lossRes.error || payRes.error)
-      const losses = lossRes.data || [], payroll = payRes.data || []
+      const losses = lossRes.data || []
+      // الراتب المغلق يُحسب في الفترة التي ينتهي فيها أسبوعه، أو في الفترة الحالية إذا أُغلق قبل انتهاء الأسبوع
+      const payroll = (payRes.data || []).filter(x => x.week_end <= eDay || (eDay === today && x.week_end > today))
       const items = sales.flatMap(x => x.sale_items)
       const retTotal = sum(rets, r => num(r.total))
       const retGross = sum(rets.flatMap(r => r.sale_return_items), itemProfit)
@@ -54,7 +61,8 @@ export default function Dashboard() {
       sales.forEach(x => { const k = fmt(new Date(x.created_at)); byDay[k] = (byDay[k] || 0) + num(x.total) })
       rets.forEach(r => { const k = fmt(new Date(r.created_at)); byDay[k] = (byDay[k] || 0) - num(r.total) })
       const cols = []
-      for (let t = new Date(s), n = 0; t <= new Date(); t = addDays(t, 1), n++) {
+      const last = isPrev ? addDays(ws, -1) : new Date()
+      for (let t = new Date(s), n = 0; t <= last; t = addDays(t, 1), n++) {
         const k = fmt(t)
         cols.push({ value: Math.max(0, byDay[k] || 0), title: k, label: p === 'month' && n % 5 ? '' : String(t.getDate()) })
       }
@@ -89,7 +97,7 @@ export default function Dashboard() {
     <div className="app">
       <h2>اللوحة الرئيسية</h2>
       <div className="tabs inner">
-        {[['day', 'اليوم'], ['week', 'الأسبوع'], ['month', 'الشهر']].map(([k, l]) =>
+        {[['day', 'اليوم'], ['week', 'الأسبوع'], ['prev', 'الأسبوع الماضي'], ['month', 'الشهر']].map(([k, l]) =>
           <button key={k} className={p === k ? 'on' : ''} onClick={() => setP(k)}>{l}</button>)}
       </div>
       {err && <p className="error">{err}</p>}
@@ -131,6 +139,7 @@ export default function Dashboard() {
         )}
         <p className="empty">
           صافي ربح المحل = ربح المبيعات − مصاريف المحل − رواتب العمال (الأسابيع المغلقة) − خسائر التالف والمسروق.
+          رواتب أي أسبوع مغلق تُحسب في الفترة التي ينتهي فيها ذلك الأسبوع (اختر «الأسبوع الماضي» أو «الشهر» لرؤيتها).
           مصاريف البيت تُعرض بشكل مستقل ولا تدخل في ربح المحل. مشتريات المحل (البضاعة) للعرض فقط لأن تكلفتها محسوبة داخل الربح.
         </p>
       </>}

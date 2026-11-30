@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { supabase } from './lib/supabase'
 
+import { nameKey, cleanText } from './lib/reports'
+
 const BUCKET = 'payments'
 const money = n => Number(n || 0).toFixed(2)
 
@@ -43,8 +45,9 @@ export default function Suppliers() {
   const merchants = useMemo(() => {
     const m = new Map()
     invoices.forEach(v => {
-      if (!m.has(v.company)) m.set(v.company, { company: v.company, phone: '', invoices: [] })
-      const g = m.get(v.company)
+      const k = nameKey(v.company) // نفس التاجر بكتابات مختلفة (مسافة/همزة) يُجمع في بطاقة واحدة
+      if (!m.has(k)) m.set(k, { company: cleanText(v.company), phone: '', invoices: [] })
+      const g = m.get(k)
       g.invoices.push(v)
       if (!g.phone && v.supplier_phone) g.phone = v.supplier_phone // الأحدث أولاً
     })
