@@ -24,7 +24,6 @@ export default function Dashboard() {
     let off = false
     const s = startOf(p), sISO = s.toISOString(), sDay = fmt(s), today = fmt(new Date())
     const ws = weekStart(new Date()), isPrev = p === 'prev'
-    const lastWeek = fmt(addDays(ws, -7))
     const eDay = isPrev ? fmt(addDays(ws, -1)) : today   // آخر يوم في الفترة (شامل)
     const eISO = isPrev ? ws.toISOString() : null          // نهاية الفترة (غير شاملة)
     const upTo = q => (eISO ? q.lt('created_at', eISO) : q)
@@ -35,16 +34,16 @@ export default function Dashboard() {
       fetchAll(() => supabase.from('products').select('id,name,stock,cost,price,archived').order('id')),
       fetchAll(() => upTo(supabase.from('sale_returns').select('id,total,created_at,sale_return_items(qty,price,cost,products(cost))').gte('created_at', sISO)).order('id')),
       supabase.from('product_losses').select('qty,cost').gte('day', sDay).lte('day', eDay),
-      supabase.from('worker_payroll').select('earned,week_start,week_end').gte('week_end', sDay).lte('week_start', eDay),
-      supabase.from('worker_payroll').select('id', { count: 'exact', head: true }).eq('week_start', lastWeek),
-      supabase.from('workers').select('id', { count: 'exact', head: true }).eq('active', true)
-    ]).then(([sales, exp, prodsAll, rets, lossRes, payRes, lastRes, wkRes]) => {
+      supabase.from('worker_week_pay').select('earned').eq('is_done', true).gte('week_end', sDay).lte('week_end', eDay),
+      supabase.from('worker_week_pay').select('earned').eq('is_done', false)
+    ]).then(([sales, exp, prodsAll, rets, lossRes, payRes, curRes]) => {
       if (off) return
       const prods = prodsAll.filter(x => !x.archived)
       const setupMissing = !!(lossRes.error || payRes.error)
       const losses = lossRes.data || []
-      // الراتب المغلق يُحسب في الفترة التي ينتهي فيها أسبوعه، أو في الفترة الحالية إذا أُغلق قبل انتهاء الأسبوع
-      const payroll = (payRes.data || []).filter(x => x.week_end <= eDay || (eDay === today && x.week_end > today))
+      // رواتب الأسابيع المنتهية (تلقائياً) تُحسب في الفترة التي ينتهي فيها الأسبوع (الخميس)
+      const payroll = payRes.data || []
+      const curPay = sum(curRes.data || [], x => num(x.earned)) // الأسبوع الجاري: لم يُخصم بعد
       const items = sales.flatMap(x => x.sale_items)
       const retTotal = sum(rets, r => num(r.total))
       const retGross = sum(rets.flatMap(r => r.sale_return_items), itemProfit)
@@ -71,7 +70,7 @@ export default function Dashboard() {
       setD({
         count: sales.length, retTotal, revenue, gross, shopExp, salaries, lossTotal, netShop,
         homeAll, afterHome: netShop - homeAll, cols, setupMissing,
-        payrollDue: !wkRes.error && !lastRes.error && num(wkRes.count) > 0 && num(lastRes.count) === 0,
+        curPay: p === 'prev' ? 0 : curPay,
         capital: sum(stocked, x => num(x.stock) * num(x.cost)),
         capitalSell: sum(stocked, x => num(x.stock) * num(x.price)),
         noCost: stocked.filter(x => num(x.cost) <= 0).length,
@@ -105,7 +104,7 @@ export default function Dashboard() {
 
       {d && <>
         {d.setupMissing && <p className="warnbox">لم تظهر الخسائر والرواتب لأن الجداول الجديدة غير موجودة. شغّل ملف store_full_setup.sql في Supabase.</p>}
-        {d.payrollDue && <p className="warnbox">رواتب الأسبوع الماضي لم تُغلق بعد، فلم تُخصم من الأرباح. افتح صفحة «العمال» واضغط «إغلاق الأسبوع» للأسبوع الماضي.</p>}
+        {d.curPay > 0 && <p className="sub">رواتب الأسبوع الجاري المتوقعة {d.curPay.toFixed(2)} ₪ ستُخصم من الأرباح تلقائياً عند انتهاء الأسبوع (من يوم الجمعة).</p>}
 
         <div className="stats big">
           {kpi('عدد الفواتير', d.count, '', false)}
@@ -138,8 +137,8 @@ export default function Dashboard() {
           </section>
         )}
         <p className="empty">
-          صافي ربح المحل = ربح المبيعات − مصاريف المحل − رواتب العمال (الأسابيع المغلقة) − خسائر التالف والمسروق.
-          رواتب أي أسبوع مغلق تُحسب في الفترة التي ينتهي فيها ذلك الأسبوع (اختر «الأسبوع الماضي» أو «الشهر» لرؤيتها).
+          صافي ربح المحل = ربح المبيعات − مصاريف المحل − رواتب العمال (الأسابيع المنتهية) − خسائر التالف والمسروق.
+          رواتب كل أسبوع تُخصم تلقائياً عند انتهائه (من يوم الجمعة)، وتظهر ضمن «الأسبوع» أو «الأسبوع الماضي» أو «الشهر». العمال الموقوفون لا تُحتسب رواتبهم.
           مصاريف البيت تُعرض بشكل مستقل ولا تدخل في ربح المحل. مشتريات المحل (البضاعة) للعرض فقط لأن تكلفتها محسوبة داخل الربح.
         </p>
       </>}

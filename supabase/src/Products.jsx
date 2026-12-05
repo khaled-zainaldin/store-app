@@ -57,8 +57,12 @@ function ProductCard({ p, sold, reload, say }) {
   const restore = () => run(() => supabase.from('products').update({ archived: false }).eq('id', p.id), () => `تم استرجاع «${p.name}»`)
   const recordLoss = () => {
     if (lossQty <= 0) return setErr('اكتب كمية التالف/المسروق')
-    if (!confirm(`تسجيل ${lossQty} قطعة من «${p.name}» (${REASON[loss.reason]}) وخصمها من المخزون؟ الخسارة ${money(lossQty * num(p.cost))} ₪`)) return
-    return run(() => supabase.rpc('record_loss', { p_product: p.id, p_qty: lossQty, p_reason: loss.reason, p_note: loss.note.trim() || null }),
+    const over = lossQty > num(p.stock)
+    const ask = over
+      ? `الكمية (${lossQty}) أكبر من المخزون المسجّل (${num(p.stock)}) وسيصبح المخزون بالسالب حتى تصحّحه.\nتسجيل ${lossQty} قطعة من «${p.name}» (${REASON[loss.reason]}) رغم ذلك؟ الخسارة ${money(lossQty * num(p.cost))} ₪`
+      : `تسجيل ${lossQty} قطعة من «${p.name}» (${REASON[loss.reason]}) وخصمها من المخزون؟ الخسارة ${money(lossQty * num(p.cost))} ₪`
+    if (!confirm(ask)) return
+    return run(() => supabase.rpc('record_loss', { p_product: p.id, p_qty: lossQty, p_reason: loss.reason, p_note: loss.note.trim() || null, p_force: over }),
       d => `تم تسجيل الخسارة: ${money(d?.loss ?? lossQty * num(p.cost))} ₪`)
   }
 
@@ -222,7 +226,7 @@ function ReportTab({ rows }) {
 
   const label = PERIODS.find(x => x[0] === period)[1]
   const z = { sold: 0, returned: 0, revenue: 0, profit: 0 }
-  const list = stats ? rows.map(p => ({ name: p.name, net: Math.max(0, (stats.map[p.id] || z).sold - (stats.map[p.id] || z).returned) })) : []
+  const list = stats ? rows.filter(p => !p.archived).map(p => ({ name: p.name, net: Math.max(0, (stats.map[p.id] || z).sold - (stats.map[p.id] || z).returned) })) : []
   const top = [...list].sort((a, b) => b.net - a.net).filter(x => x.net > 0).slice(0, 8)
   const worst = [...list].sort((a, b) => a.net - b.net).slice(0, 8)
   const revenue = stats ? Object.values(stats.map).reduce((s, x) => s + x.revenue, 0) : 0
@@ -264,50 +268,74 @@ function LossTab({ rows, reload, say }) {
   const [losses, setLosses] = useState([])
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
-  const [f, setF] = useState({ name: '', qty: '', reason: 'damaged', note: '', day: fmt(new Date()) })
+  const [sel, setSel] = useState(null)
+  const [q, setQ] = useState('')
+  const [f, setF] = useState({ qty: '', reason: 'damaged', note: '', day: fmt(new Date()), force: false })
 
   const load = () => {
     const since = sinceOf(period)
     return fetchAll(() => {
-      let q = supabase.from('product_losses').select('id,product_id,qty,reason,cost,note,day,products(name,code)')
-      if (since) q = q.gte('day', fmt(new Date(since)))
-      return q.order('day', { ascending: false }).order('id')
+      let qy = supabase.from('product_losses').select('id,product_id,qty,reason,cost,note,day,products(name,code)')
+      if (since) qy = qy.gte('day', fmt(new Date(since)))
+      return qy.order('day', { ascending: false }).order('id')
     }).then(d => { setLosses(d); setErr('') })
       .catch(() => setErr('تعذر تحميل السجل. شغّل ملف store_full_setup.sql في Supabase.'))
   }
   useEffect(() => { load() }, [period])
 
-  const product = rows.find(p => p.name === f.name.trim())
+  const product = rows.find(p => p.id === sel)
+  const t = q.trim().toLowerCase()
+  const results = !t ? [] : rows.filter(p => !p.archived && (p.name.toLowerCase().includes(t) || p.code.toLowerCase().includes(t))).slice(0, 6)
   const qty = num(f.qty)
+  const over = !!product && qty > num(product.stock)
   const total = losses.reduce((s, l) => s + num(l.qty) * num(l.cost), 0)
   const label = PERIODS.find(x => x[0] === period)[1]
 
   async function submit(e) {
     e.preventDefault()
     if (busy) return
-    if (!product) return setErr('اختر منتجاً من القائمة (اكتب الاسم واختره من الاقتراحات)')
-    if (qty <= 0) return setErr('اكتب الكمية')
+    if (!product) return setErr('ابحث عن المنتج في الأعلى واضغط عليه لاختياره.')
+    if (qty <= 0) return setErr('اكتب الكمية.')
+    if (over && !f.force) return setErr(`الكمية (${qty}) أكبر من المخزون المسجّل (${num(product.stock)}). صحّح المخزون من تبويب «المنتجات»، أو فعّل خيار «سجّل رغم نقص المخزون».`)
     setBusy(true); setErr('')
-    const { data, error } = await supabase.rpc('record_loss', { p_product: product.id, p_qty: qty, p_reason: f.reason, p_note: f.note.trim() || null, p_day: f.day || null })
+    const { data, error } = await supabase.rpc('record_loss', {
+      p_product: product.id, p_qty: qty, p_reason: f.reason, p_note: f.note.trim() || null, p_day: f.day || null, p_force: over
+    })
     setBusy(false)
-    if (error) return setErr(error.message || 'تعذر التسجيل')
-    say(`تم تسجيل الخسارة: ${money(data?.loss)} ₪`)
-    setF({ ...f, name: '', qty: '', note: '' })
+    if (error) return setErr(error.message || 'تعذر التسجيل. تأكد من الاتصال ومن تشغيل ملف store_full_setup.sql.')
+    say(`تم تسجيل الخسارة: ${money(data?.loss)} ₪ — المخزون الآن ${num(data?.new_stock)}`)
+    setSel(null); setQ(''); setF({ ...f, qty: '', note: '', force: false })
     await load(); reload()
   }
 
   async function del(l) {
     if (!confirm(`حذف هذا السجل؟ سيُرجَع ${num(l.qty)} قطعة من «${l.products?.name}» إلى المخزون.`)) return
     const { error } = await supabase.rpc('delete_loss', { p_id: l.id })
-    if (error) return setErr('تعذر حذف السجل.')
+    if (error) return setErr(error.message || 'تعذر حذف السجل.')
     await load(); reload()
   }
 
   return (
     <>
-      <datalist id="lossprods">{rows.filter(p => !p.archived).map(p => <option key={p.id} value={p.name} />)}</datalist>
       <form className="meta" onSubmit={submit}>
-        <input list="lossprods" placeholder="اسم المنتج" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} />
+        {!product ? (
+          <>
+            <input placeholder="ابحث عن المنتج بالاسم أو الكود" value={q} onChange={e => setQ(e.target.value)} />
+            {results.map(p => (
+              <button key={p.id} type="button" className="result" onClick={() => { setSel(p.id); setQ(''); setErr('') }}>
+                <span>{p.name} <small>{p.code}</small></span>
+                <span>المخزون {num(p.stock)} · تكلفة {money(p.cost)}</span>
+              </button>
+            ))}
+            {t && !results.length && <p className="empty">لا يوجد منتج بهذا الاسم أو الكود.</p>}
+          </>
+        ) : (
+          <div className="panel">
+            <div className="row2"><b>{product.name} <small className="sub">{product.code}</small></b>
+              <button type="button" className="link" onClick={() => { setSel(null); setErr('') }}>تغيير المنتج</button></div>
+            <small className="sub">المخزون المسجّل {num(product.stock)} · تكلفة القطعة {money(product.cost)}</small>
+          </div>
+        )}
         <div className="duo">
           <label><small>الكمية (قطع)</small><input type="number" min="0" step="any" value={f.qty} onChange={e => setF({ ...f, qty: e.target.value })} /></label>
           <label><small>السبب</small>
@@ -317,7 +345,11 @@ function LossTab({ rows, reload, say }) {
         </div>
         <input type="date" value={f.day} max={fmt(new Date())} onChange={e => setF({ ...f, day: e.target.value })} />
         <input placeholder="ملاحظة (اختياري)" value={f.note} onChange={e => setF({ ...f, note: e.target.value })} />
-        {product && qty > 0 && <small className="neg">الخسارة المتوقعة: {money(qty * num(product.cost))} ₪ · المخزون الحالي {num(product.stock)}</small>}
+        {product && qty > 0 && <small className="neg">الخسارة المتوقعة: {money(qty * num(product.cost))} ₪ (الكمية × التكلفة)</small>}
+        {over && (
+          <label className="row2"><span className="neg">الكمية أكبر من المخزون المسجّل. سجّل رغم نقص المخزون (يصبح المخزون بالسالب)</span>
+            <input type="checkbox" className="chk" checked={f.force} onChange={e => setF({ ...f, force: e.target.checked })} /></label>
+        )}
         {err && <p className="error">{err}</p>}
         <button className="primary" disabled={busy}>تسجيل وخصم من المخزون</button>
       </form>
@@ -330,8 +362,12 @@ function LossTab({ rows, reload, say }) {
         <div className="kpi"><small>عدد السجلات</small><b>{losses.length}</b></div>
       </div>
       {losses.length > 0 && (
-        <section className="card"><h3>الخسارة حسب السبب</h3>
-          <Bars items={groupSum(losses, l => REASON[l.reason] || l.reason, l => num(l.qty) * num(l.cost))} /></section>
+        <>
+          <section className="card"><h3>الخسارة حسب السبب</h3>
+            <Bars items={groupSum(losses, l => REASON[l.reason] || l.reason, l => num(l.qty) * num(l.cost))} /></section>
+          <section className="card"><h3>أكثر المنتجات خسارة</h3>
+            <Bars items={groupSum(losses, l => l.products?.name || '—', l => num(l.qty) * num(l.cost)).slice(0, 5)} /></section>
+        </>
       )}
       <section className="cart">
         {losses.map(l => (

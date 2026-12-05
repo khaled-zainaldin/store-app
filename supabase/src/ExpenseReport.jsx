@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { supabase } from './lib/supabase'
 import { fmt, weekStart } from './lib/dates'
 import { Bars, groupSum } from './Charts.jsx'
-import { loadPeriod, buildFullReport, groupSumNorm, compareSpenders, isInvoiceExpense } from './lib/reports'
+import { loadPeriod, buildFullReport, groupSumNorm, compareSpenders, isInvoiceExpense, peopleDetails, supplierDetails } from './lib/reports'
 
 const today = () => fmt(new Date())
 const RANGES = {
@@ -43,6 +43,8 @@ export default function ExpenseReport() {
   const amt = r => Number(r.amount)
   const sm = data?.sm
   const cmp = data ? compareSpenders(data.expenses, data.invoices) : null
+  const people = data ? peopleDetails(data.expenses) : []
+  const suppliers = data ? supplierDetails(data.invoices) : []
   const pct = v => (cmp && cmp.total > 0 ? ((v / cmp.total) * 100).toFixed(1) : '0.0')
 
   return (
@@ -70,6 +72,37 @@ export default function ExpenseReport() {
           <div className="row2"><span><b>صافي ربح المحل</b></span><b className={sm.netShop >= 0 ? 'pos' : 'neg'}>{m2(sm.netShop)} ₪</b></div>
           <div className="row2"><span>مصاريف البيت</span><b>{m2(sm.homeTotal)} ₪</b></div>
           <div className="row2"><span><b>المتبقي بعد مصاريف البيت</b></span><b className={sm.afterHome >= 0 ? 'pos' : 'neg'}>{m2(sm.afterHome)} ₪</b></div>
+        </section>
+      )}
+
+      {data && (
+        <section className="card"><h3>تقرير من قام بالصرف</h3>
+          {people.map(g => (
+            <details key={g.label} className="order">
+              <summary><span>{g.label} <small className="sub">({g.rows.length} سجل)</small></span><b>{m2(g.total)} ₪</b></summary>
+              {g.rows.map(r => <p key={r.id}>{r.day} · {KIND[r.kind]} · {PLACE[r.place]} — {r.reason}: <b>{m2(r.amount)} ₪</b></p>)}
+            </details>
+          ))}
+          {!people.length && <p className="empty">لا يوجد صرف بهذه الفترة.</p>}
+        </section>
+      )}
+
+      {data && (
+        <section className="card"><h3>فواتير التجار بالتفصيل</h3>
+          {suppliers.map(g => (
+            <details key={g.label} className="order">
+              <summary><span>{g.label} <small className="sub">({g.invoices.length} فاتورة)</small></span><b>{m2(g.total)} ₪</b></summary>
+              {g.phone && <p><a href={`tel:${g.phone}`}>اتصال بالتاجر: {g.phone}</a></p>}
+              {g.invoices.map(v => (
+                <p key={v.id}>
+                  {v.day} — إجمالي الأصناف {m2(Number(v.subtotal) > 0 ? v.subtotal : Number(v.total) + Number(v.discount || 0))}
+                  {Number(v.discount) > 0 ? ` − خصم ${m2(v.discount)}` : ''} = <b>{m2(v.total)} ₪</b>
+                  {(v.supplier_invoice_items || []).length > 0 && <small className="sub"> ({v.supplier_invoice_items.length} صنف)</small>}
+                </p>
+              ))}
+            </details>
+          ))}
+          {!suppliers.length && <p className="empty">لا توجد فواتير تجار بهذه الفترة.</p>}
         </section>
       )}
 

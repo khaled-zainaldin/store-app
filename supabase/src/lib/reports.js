@@ -48,6 +48,38 @@ export function compareSpenders(expenses, invoices) {
   return { people, suppliers, all, peopleTotal, suppliersTotal, total: peopleTotal + suppliersTotal }
 }
 
+const topLabel = labels => Object.entries(labels).sort((a, b) => b[1] - a[1])[0][0]
+
+// كل سجلات الصرف مجمّعة لكل شخص (بدون فواتير التجار)
+export function peopleDetails(expenses) {
+  const m = new Map()
+  expenses.filter(e => !isInvoiceExpense(e)).forEach(e => {
+    const raw = cleanText(e.who), k = nameKey(raw)
+    const g = m.get(k) || { labels: {}, total: 0, rows: [] }
+    g.labels[raw] = (g.labels[raw] || 0) + 1
+    g.total += Number(e.amount) || 0
+    g.rows.push(e)
+    m.set(k, g)
+  })
+  return [...m.values()].map(g => ({ label: topLabel(g.labels), total: g.total, rows: g.rows })).sort((a, b) => b.total - a.total)
+}
+
+// كل فواتير كل تاجر (بعد الخصم)
+export function supplierDetails(invoices) {
+  const m = new Map()
+  invoices.forEach(v => {
+    const raw = cleanText(v.company), k = nameKey(raw)
+    const g = m.get(k) || { labels: {}, total: 0, discount: 0, phone: '', invoices: [] }
+    g.labels[raw] = (g.labels[raw] || 0) + 1
+    g.total += Number(v.total) || 0
+    g.discount += Number(v.discount) || 0
+    if (!g.phone && v.supplier_phone) g.phone = v.supplier_phone
+    g.invoices.push(v)
+    m.set(k, g)
+  })
+  return [...m.values()].map(g => ({ label: topLabel(g.labels), total: g.total, discount: g.discount, phone: g.phone, invoices: g.invoices })).sort((a, b) => b.total - a.total)
+}
+
 const parse = s => { const [y, m, d] = s.split('-').map(Number); return [y, m - 1, d] }
 const dayStart = s => { const [y, m, d] = parse(s); return new Date(y, m, d) }
 const nextDay = s => { const [y, m, d] = parse(s); return new Date(y, m, d + 1) }
@@ -68,9 +100,10 @@ export async function loadPeriod(from, to) {
     fetchAll(() => supabase.from('product_losses')
       .select('id,qty,reason,cost,note,day,products(name,code)')
       .gte('day', from).lte('day', to).order('day').order('id')),
-    fetchAll(() => supabase.from('worker_payroll')
-      .select('*,workers(name)')
-      .gte('week_end', from).lte('week_end', to).order('week_end').order('id')),
+    // رواتب الأسابيع المنتهية تلقائياً (العمال الموقوفون غير محسوبين)
+    fetchAll(() => supabase.from('worker_week_pay')
+      .select('*')
+      .eq('is_done', true).gte('week_end', from).lte('week_end', to).order('week_end').order('worker_id')),
     fetchAll(() => supabase.from('supplier_invoices')
       .select('id,company,day,total,subtotal,discount,supplier_phone,supplier_invoice_items(product_name,qty,buy_price,sell_price)')
       .gte('day', from).lte('day', to).order('day').order('id'))
@@ -136,6 +169,14 @@ export async function buildFullReport(from, to, preloaded) {
       [{ v: 'المجموع', b: true }, '', '', B(cmp.total), B(cmp.total > 0 ? 100 : 0, false)]]
   }
 
+  // تقرير من قام بالصرف: كل شخص مع سجلاته وإجماليه
+  const personRows = [['الشخص', 'التاريخ', 'النوع', 'المكان', 'السبب', 'المبلغ']]
+  peopleDetails(d.expenses).forEach(g => {
+    personRows.push([{ v: g.label, b: true }, '', '', '', { v: `إجمالي (${g.rows.length} سجل)`, b: true }, B(g.total)])
+    g.rows.forEach(e => personRows.push(['', e.day, KIND[e.kind] || e.kind, PLACE[e.place] || e.place, e.reason, n(e.amount)]))
+  })
+  const personSheet = { name: 'تقرير من قام بالصرف', widths: [22, 14, 12, 12, 30, 14], money: [5], rows: personRows }
+
   const expRows = place => {
     const list = d.expenses.filter(e => e.place === place)
     return [
@@ -191,7 +232,7 @@ export async function buildFullReport(from, to, preloaded) {
     [{ v: 'الإجمالي', b: true }, '', '', '', '', '', B(sm.lossTotal)]]
 
   const payRows = [['الأسبوع (من)', 'الأسبوع (إلى)', 'العامل', 'الراتب الأسبوعي', 'أيام الغياب', 'خصم الغياب', 'البونص', 'المستحق (يُخصم من الأرباح)', 'السلف', 'صافي التسليم'],
-    ...d.payroll.map(p => [p.week_start, p.week_end, p.workers?.name || '', n(p.weekly_salary), n(p.absent_days), n(p.absence_deduction), n(p.bonus), n(p.earned), n(p.advances), n(p.net_pay)]),
+    ...d.payroll.map(p => [p.week_start, p.week_end, p.worker_name || '', n(p.weekly_salary), n(p.absent_days), n(p.absence_deduction), n(p.bonus), n(p.earned), n(p.advances), n(p.net_pay)]),
     [{ v: 'الإجمالي', b: true }, '', '', '', '', '', '', B(sm.salaries), B(sum(d.payroll, p => n(p.advances))), B(sum(d.payroll, p => n(p.net_pay)))]]
 
   downloadXlsx(`تقرير المتجر ${from} إلى ${to}.xlsx`, [
@@ -199,6 +240,7 @@ export async function buildFullReport(from, to, preloaded) {
     { name: 'مصاريف المحل', widths: [14, 12, 20, 32, 14], money: [4], rows: expRows('shop') },
     { name: 'مصاريف البيت', widths: [14, 12, 20, 32, 14], money: [4], rows: expRows('home') },
     peopleSheet,
+    personSheet,
     suppliersSum,
     suppliersDet,
     { name: 'المبيعات', widths: [22, 20, 16, 16, 16, 16, 14], money: [5, 6], rows: salesRows },

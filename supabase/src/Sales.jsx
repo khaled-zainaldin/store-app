@@ -8,7 +8,7 @@ const METHODS = [
   ['palpay', 'بال باي']
 ]
 
-export default function Sales({ onLogout }) {
+export default function Sales({ onLogout, isAdmin = false }) {
   const [products, setProducts] = useState([])
   const [q, setQ] = useState('')
   const [cart, setCart] = useState({})
@@ -51,17 +51,19 @@ export default function Sales({ onLogout }) {
   // المتوفر للبيع = مخزون المنتج − الكميات المحجوزة في فواتير بانتظار الرفع
   const stockOf = p => (p && p.stock != null && p.stock !== '' ? Number(p.stock) - (reserved[p.id] || 0) : Infinity)
   const note = t => { setWarn(t); setTimeout(() => setWarn(''), 5000) }
+  // رقم الكمية المتبقية يراه المدير فقط، أما الموظف فيرى رسالة بدون أرقام
+  const limitMsg = (p, have) => (isAdmin ? `المتوفر من «${p?.name}» ${have} فقط.` : `الكمية المطلوبة من «${p?.name}» أكبر من المتوفر.`)
 
   const add = p => {
     const have = stockOf(p), inCart = cart[p.id]?.qty || 0
     if (have <= 0) return note(`«${p.name}» نفدت كميته، لا يمكن بيعه حتى يتم تجديد الكمية.`)
-    if (inCart + 1 > have) return note(`المتوفر من «${p.name}» ${have} فقط.`)
+    if (inCart + 1 > have) return note(limitMsg(p, have))
     setCart(c => ({ ...c, [p.id]: c[p.id] ? { ...c[p.id], qty: c[p.id].qty + 1 } : { ...p, qty: 1 } }))
     setQ('')
   }
   const setQty = (id, qty) => {
     const p = products.find(x => x.id === id), have = stockOf(p)
-    if (qty > have) { note(`المتوفر من «${p?.name}» ${have} فقط.`); qty = have }
+    if (qty > have) { note(limitMsg(p, have)); qty = have }
     setCart(c => {
       const n = { ...c }
       if (qty <= 0) delete n[id]; else n[id] = { ...n[id], qty }
@@ -102,7 +104,7 @@ export default function Sales({ onLogout }) {
       {results.map(p => (
         <button key={p.id} className="result" style={{ opacity: stockOf(p) <= 0 ? 0.5 : 1 }} onClick={() => add(p)}>
           <span>{p.name} <small>{p.code}</small></span>
-          <span>{p.price} ₪{Number.isFinite(stockOf(p)) && (stockOf(p) <= 0 ? ' · نفدت' : ` · متوفر ${stockOf(p)}`)}</span>
+          <span>{p.price} ₪{Number.isFinite(stockOf(p)) && (stockOf(p) <= 0 ? ' · نفدت' : isAdmin ? ` · متوفر ${stockOf(p)}` : '')}</span>
         </button>
       ))}
       {warn && <p className="error">{warn}</p>}

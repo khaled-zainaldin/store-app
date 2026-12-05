@@ -160,24 +160,6 @@ create table if not exists worker_notes (
   created_at timestamptz not null default now()
 );
 
--- رواتب الأسابيع المغلقة (المستحق هو الذي يُخصم من الأرباح)
-create table if not exists worker_payroll (
-  id uuid primary key default gen_random_uuid(),
-  worker_id uuid not null references workers(id) on delete cascade,
-  week_start date not null,
-  week_end date not null,
-  weekly_salary numeric not null,
-  present_days int not null default 0,
-  absent_days int not null default 0,
-  absence_deduction numeric not null default 0,
-  bonus numeric not null default 0,
-  earned numeric not null,       -- المستحق = الراتب - خصم الغياب + البونص
-  advances numeric not null default 0,
-  net_pay numeric not null,      -- صافي التسليم = المستحق - السلف
-  closed_at timestamptz not null default now(),
-  unique (worker_id, week_start)
-);
-
 -- متوسط التكلفة بعد كل فاتورة تاجر
 alter table supplier_invoice_items add column if not exists avg_cost_after numeric;
 
@@ -187,6 +169,9 @@ alter table expenses add column if not exists invoice_id uuid references supplie
 -- تثبيت تكلفة القطعة وقت البيع والمرتجع (حتى لا تتغير الأرباح القديمة)
 alter table sale_items       add column if not exists cost numeric;
 alter table sale_return_items add column if not exists cost numeric;
+
+-- فاتورة التبديل مرتبطة بالفاتورة الأصلية
+alter table sales add column if not exists exchange_of uuid references sales(id);
 
 -- التالف والمسروق
 create table if not exists product_losses (
@@ -237,9 +222,17 @@ begin
   if auth.uid() is null then raise exception 'not authenticated'; end if;
 
   if coalesce(payload->>'customer_name','') <> '' or coalesce(payload->>'customer_phone','') <> '' then
-    insert into customers(name, phone)
-    values (coalesce(nullif(payload->>'customer_name',''), 'بدون اسم'), nullif(payload->>'customer_phone',''))
-    returning id into v_cust;
+    -- نفس الزبون (نفس الهاتف، أو نفس الاسم عند عدم وجود هاتف) يُستعمل سجله السابق بدل إنشاء سجل جديد
+    select id into v_cust from customers
+     where (nullif(payload->>'customer_phone','') is not null and phone = nullif(payload->>'customer_phone',''))
+        or (nullif(payload->>'customer_phone','') is null and phone is null
+            and name = coalesce(nullif(payload->>'customer_name',''), 'بدون اسم'))
+     limit 1;
+    if v_cust is null then
+      insert into customers(name, phone)
+      values (coalesce(nullif(payload->>'customer_name',''), 'بدون اسم'), nullif(payload->>'customer_phone',''))
+      returning id into v_cust;
+    end if;
   end if;
 
   insert into sales(id, seller_id, customer_id, payment_method, total)
@@ -344,7 +337,10 @@ begin
 end $$;
 
 -- تسجيل تالف / مسروق: يخصم من المخزون ويحسب الخسارة بتكلفة القطعة
-create or replace function record_loss(p_product uuid, p_qty numeric, p_reason text, p_note text default null, p_day date default null)
+-- p_force: التسجيل رغم أن الكمية أكبر من المخزون المسجّل (يصبح المخزون سالباً ليُصحَّح لاحقاً)
+drop function if exists record_loss(uuid, numeric, text, text, date);
+create or replace function record_loss(p_product uuid, p_qty numeric, p_reason text, p_note text default null,
+                                       p_day date default null, p_force boolean default false)
 returns jsonb
 language plpgsql security definer
 set search_path = public as $$
@@ -355,11 +351,13 @@ begin
   if p_reason not in ('damaged','stolen','expired','other') then raise exception 'سبب غير صحيح'; end if;
   select stock, cost into v_stock, v_cost from products where id = p_product for update;
   if not found then raise exception 'المنتج غير موجود'; end if;
-  if p_qty > v_stock then raise exception 'الكمية أكبر من المخزون الحالي (%). صحّح المخزون أولاً', v_stock; end if;
+  if p_qty > v_stock and not coalesce(p_force, false) then
+    raise exception 'الكمية أكبر من المخزون المسجّل (%)', v_stock;
+  end if;
   update products set stock = stock - p_qty where id = p_product;
   insert into product_losses(product_id, qty, reason, cost, note, day)
   values (p_product, p_qty, p_reason, v_cost, nullif(trim(coalesce(p_note, '')), ''), coalesce(p_day, current_date));
-  return jsonb_build_object('loss', round(p_qty * v_cost, 2));
+  return jsonb_build_object('loss', round(p_qty * v_cost, 2), 'new_stock', v_stock - p_qty);
 end $$;
 
 -- حذف منتج: نهائي إذا ما له أي سجل، وإلا يُخفى (أرشفة) حتى تبقى المبيعات والتقارير القديمة سليمة
@@ -394,45 +392,16 @@ begin
   delete from product_losses where id = p_id;
 end $$;
 
--- إغلاق أسبوع العمال: يثبّت الرواتب المستحقة لتُخصم من الأرباح (السبت إلى الخميس)
-create or replace function close_week(p_week_start date) returns jsonb
-language plpgsql security definer
-set search_path = public as $$
-declare
-  w record; v_end date := p_week_start + 5;
-  v_abs int; v_pres int; v_adv numeric; v_bon numeric; v_ded numeric; v_earned numeric;
-  n int := 0; tot numeric := 0;
-begin
-  if not is_admin() then raise exception 'غير مسموح'; end if;
-  for w in select * from workers
-           where active   -- الموقوفون (المؤرشفون) لا يُحتسب راتبهم
-             and (started_on is null or started_on <= v_end)
-  loop
-    continue when exists (select 1 from worker_payroll where worker_id = w.id and week_start = p_week_start);
-    select count(*) filter (where status = 'absent'), count(*) filter (where status = 'present')
-      into v_abs, v_pres from attendance where worker_id = w.id and day between p_week_start and v_end;
-    select coalesce(sum(amount), 0) into v_adv from advances where worker_id = w.id and day between p_week_start and v_end;
-    select coalesce(sum(amount), 0) into v_bon from worker_bonuses where worker_id = w.id and day between p_week_start and v_end;
-    v_ded := v_abs * w.weekly_salary / 6;
-    v_earned := w.weekly_salary - v_ded + v_bon;
-    insert into worker_payroll(worker_id, week_start, week_end, weekly_salary, present_days, absent_days,
-                               absence_deduction, bonus, earned, advances, net_pay)
-    values (w.id, p_week_start, v_end, w.weekly_salary, v_pres, v_abs, v_ded, v_bon, v_earned, v_adv, v_earned - v_adv);
-    n := n + 1; tot := tot + v_earned;
-  end loop;
-  return jsonb_build_object('closed', n, 'earned', tot);
-end $$;
+-- الرواتب صارت تُحسب تلقائياً (انظر العرض worker_week_pay) ولا يوجد إغلاق يدوي للأسبوع
+drop function if exists close_week(date);
+drop function if exists reopen_week(date);
 
-create or replace function reopen_week(p_week_start date) returns int
-language plpgsql security definer
+-- بداية الأسبوع (السبت) لأي تاريخ
+create or replace function week_start_of(d date) returns date
+language sql immutable
 set search_path = public as $$
-declare n int;
-begin
-  if not is_admin() then raise exception 'غير مسموح'; end if;
-  delete from worker_payroll where week_start = p_week_start;
-  get diagnostics n = row_count;
-  return n;
-end $$;
+  select d - ((extract(dow from d)::int + 1) % 7)
+$$;
 
 -- مرتجع من صفحة المدير: يستخدم نفس دالة المرتجع (التي تقفل الفاتورة)
 create or replace function process_return(payload jsonb) returns void
@@ -443,20 +412,22 @@ begin
   perform submit_return(payload);
 end $$;
 
--- إرجاع منتجات من صفحة الموظف: البحث عن فواتير الزبون
+-- إرجاع/تبديل من صفحة الموظف: البحث عن الفواتير
+-- بدون نص بحث: آخر فواتير 3 أيام. وبالنص: اسم الزبون أو هاتفه أو تاريخ الفاتورة (2026-11-28) أو قيمتها.
+-- ويشمل الفواتير بدون زبون مسجّل.
 create or replace function find_sales_for_return(q text)
 returns jsonb
 language plpgsql security definer stable
 set search_path = public as $$
+declare k text := trim(coalesce(q, ''));
 begin
   if auth.uid() is null then raise exception 'not authenticated'; end if;
-  if length(trim(coalesce(q, ''))) < 2 then return '[]'::jsonb; end if;
 
   return coalesce((
-    select jsonb_agg(row_to_json(t)::jsonb order by t.created_at desc)
+    select jsonb_agg(row_to_json(t2)::jsonb order by t2.created_at desc)
     from (
-      select sa.id, sa.created_at, sa.total,
-             c.name as customer_name, c.phone as customer_phone,
+      select sa.id, sa.created_at, sa.total, sa.exchange_of,
+             coalesce(c.name, 'زبون غير مسجل') as customer_name, c.phone as customer_phone,
              (
                select coalesce(jsonb_agg(jsonb_build_object(
                         'product_id', x.product_id,
@@ -480,12 +451,16 @@ begin
                join products p on p.id = x.product_id
              ) as items
       from sales sa
-      join customers c on c.id = sa.customer_id
-      where c.name ilike '%' || trim(q) || '%'
-         or c.phone ilike '%' || trim(q) || '%'
+      left join customers c on c.id = sa.customer_id
+      where (length(k) < 2 and sa.created_at >= now() - interval '3 days')
+         or (length(k) >= 2 and (
+                c.name ilike '%' || k || '%'
+             or c.phone ilike '%' || k || '%'
+             or sa.created_at::date::text = k
+             or case when k ~ '^[0-9]+(\.[0-9]+)?$' then sa.total = k::numeric else false end))
       order by sa.created_at desc
-      limit 15
-    ) t
+      limit 20
+    ) t2
   ), '[]'::jsonb);
 end $$;
 
@@ -540,6 +515,51 @@ begin
 
   update sale_returns set total = v_total where id = v_ret;
   return jsonb_build_object('total', v_total);
+end $$;
+
+-- تبديل: إرجاع منتجات من فاتورة + بيع منتجات بديلة للزبون نفسه في عملية واحدة (إما تنجح كلها أو لا شيء)
+create or replace function submit_exchange(payload jsonb) returns jsonb
+language plpgsql security definer
+set search_path = public as $$
+declare
+  v_sale uuid := (payload->>'sale_id')::uuid;
+  v_orig sales%rowtype;
+  v_ret jsonb; v_refund numeric; v_new uuid := gen_random_uuid();
+  it jsonb; v_pid uuid; v_qty numeric; v_price numeric; v_stock numeric; v_cost numeric; v_name text;
+  v_total numeric := 0;
+begin
+  if auth.uid() is null then raise exception 'not authenticated'; end if;
+  select * into v_orig from sales where id = v_sale;
+  if not found then raise exception 'الفاتورة غير موجودة'; end if;
+  if jsonb_array_length(coalesce(payload->'new_items', '[]'::jsonb)) = 0 then
+    raise exception 'أضف المنتج البديل';
+  end if;
+
+  v_ret := submit_return(jsonb_build_object(
+    'sale_id', v_sale,
+    'note', 'تبديل' || coalesce(' — ' || nullif(trim(coalesce(payload->>'note', '')), ''), ''),
+    'items', coalesce(payload->'return_items', '[]'::jsonb)));
+  v_refund := (v_ret->>'total')::numeric;
+
+  insert into sales(id, seller_id, customer_id, payment_method, total, exchange_of)
+  values (v_new, auth.uid(), v_orig.customer_id, coalesce(nullif(payload->>'payment_method', ''), 'cash'), 0, v_sale);
+
+  for it in select * from jsonb_array_elements(payload->'new_items') loop
+    v_pid := (it->>'product_id')::uuid;
+    v_qty := (it->>'qty')::numeric;
+    v_price := (it->>'price')::numeric;
+    if v_qty is null or v_qty <= 0 then raise exception 'كمية غير صحيحة'; end if;
+    if v_price is null or v_price < 0 then raise exception 'سعر غير صحيح'; end if;
+    select name, stock, cost into v_name, v_stock, v_cost from products where id = v_pid for update;
+    if not found then raise exception 'المنتج غير موجود'; end if;
+    if v_qty > v_stock then raise exception 'نفدت كمية «%»، لا يمكن تبديله حتى يتم تجديد الكمية', v_name; end if;
+    insert into sale_items(sale_id, product_id, qty, price, cost) values (v_new, v_pid, v_qty, v_price, v_cost);
+    update products set stock = stock - v_qty where id = v_pid;
+    v_total := v_total + v_qty * v_price;
+  end loop;
+
+  update sales set total = v_total where id = v_new;
+  return jsonb_build_object('refund', v_refund, 'new_total', v_total, 'difference', v_total - v_refund, 'sale_id', v_new);
 end $$;
 
 -- تعديل خصم الفاتورة و/أو رقم التاجر. الإجمالي النهائي = إجمالي الأصناف − الخصم
@@ -615,6 +635,50 @@ select p.id as product_id,
   coalesce((select sum(qty) from sale_return_items ri where ri.product_id = p.id), 0) as returned
 from products p;
 
+-- الرواتب الأسبوعية تلقائياً (السبت إلى الخميس). تُخصم من الأرباح عندما ينتهي الأسبوع (is_done).
+-- المستحق = الراتب − خصم أيام الغياب + البونص. السلف جزء من دفع الراتب فلا تُخصم مرة ثانية.
+-- العامل الموقوف: لا تُحتسب الأسابيع التي لم تنتهِ قبل تاريخ إيقافه، ولا ما بعده.
+create or replace view worker_week_pay with (security_invoker = true) as
+with first_day as (
+  select w.id as worker_id,
+         coalesce(w.started_on, (
+           select min(x.d) from (
+             select min(a.day) as d from attendance a where a.worker_id = w.id
+             union all select min(v.day) from advances v where v.worker_id = w.id
+             union all select min(b.day) from worker_bonuses b where b.worker_id = w.id
+           ) x), current_date) as d
+  from workers w
+), wk as (
+  select w.id as worker_id, w.name as worker_name, w.weekly_salary, w.active, w.stopped_at, g::date as week_start
+  from workers w
+  join first_day f on f.worker_id = w.id
+  cross join lateral generate_series(week_start_of(f.d), week_start_of(current_date), interval '7 days') g
+)
+select wk.worker_id, wk.worker_name, wk.week_start, wk.week_start + 5 as week_end, wk.weekly_salary,
+       (wk.week_start + 5 < current_date) as is_done,
+       coalesce(a.present_days, 0) as present_days,
+       coalesce(a.absent_days, 0) as absent_days,
+       round(coalesce(a.absent_days, 0) * wk.weekly_salary / 6, 2) as absence_deduction,
+       coalesce(bo.amount, 0) as bonus,
+       coalesce(ad.amount, 0) as advances,
+       round(wk.weekly_salary - coalesce(a.absent_days, 0) * wk.weekly_salary / 6 + coalesce(bo.amount, 0), 2) as earned,
+       round(wk.weekly_salary - coalesce(a.absent_days, 0) * wk.weekly_salary / 6 + coalesce(bo.amount, 0) - coalesce(ad.amount, 0), 2) as net_pay
+from wk
+left join lateral (
+  select count(*) filter (where t.status = 'absent')::int as absent_days,
+         count(*) filter (where t.status = 'present')::int as present_days
+  from attendance t where t.worker_id = wk.worker_id and t.day between wk.week_start and wk.week_start + 5
+) a on true
+left join lateral (
+  select sum(t.amount) as amount from worker_bonuses t
+  where t.worker_id = wk.worker_id and t.day between wk.week_start and wk.week_start + 5
+) bo on true
+left join lateral (
+  select sum(t.amount) as amount from advances t
+  where t.worker_id = wk.worker_id and t.day between wk.week_start and wk.week_start + 5
+) ad on true
+where wk.active or (wk.stopped_at is not null and wk.week_start + 5 < wk.stopped_at);
+
 ---------------------------------------------------------------
 -- 4) الحماية RLS (المدير فقط، والبائع عبر الدوال والعرض)
 ---------------------------------------------------------------
@@ -632,7 +696,7 @@ begin
     'expenses','workers','attendance','advances','worker_bonuses',
     'supplier_invoices','supplier_invoice_items','supplier_payment_images',
     'sale_returns','sale_return_items',
-    'worker_notes','worker_payroll','product_losses'
+    'worker_notes','product_losses'
   ] loop
     execute format('alter table %I enable row level security', t);
     execute format('drop policy if exists "admin all" on %I', t);
@@ -650,8 +714,10 @@ grant usage, select on all sequences in schema public to authenticated;
 -- العروض: للمسجّلين فقط (لا وصول بدون تسجيل دخول)
 revoke all on products_seller from anon;
 revoke all on product_sales   from anon;
+revoke all on worker_week_pay from anon;
 grant select on products_seller to authenticated;
 grant select on product_sales   to authenticated;
+grant select on worker_week_pay to authenticated;
 
 -- الدوال: للمسجّلين فقط
 revoke all on function submit_sale(jsonb)                          from public, anon;
@@ -660,11 +726,10 @@ revoke all on function process_return(jsonb)                       from public, 
 revoke all on function find_sales_for_return(text)                 from public, anon;
 revoke all on function submit_return(jsonb)                        from public, anon;
 revoke all on function add_stock(uuid, numeric, numeric, numeric)  from public, anon;
-revoke all on function record_loss(uuid, numeric, text, text, date) from public, anon;
+revoke all on function record_loss(uuid, numeric, text, text, date, boolean) from public, anon;
 revoke all on function delete_loss(uuid)                           from public, anon;
 revoke all on function delete_product(uuid)                        from public, anon;
-revoke all on function close_week(date)                            from public, anon;
-revoke all on function reopen_week(date)                           from public, anon;
+revoke all on function submit_exchange(jsonb)                      from public, anon;
 revoke all on function set_supplier_invoice_extras(text, numeric, text) from public, anon;
 revoke all on function set_supplier_phone(text, text)              from public, anon;
 grant execute on function submit_sale(jsonb)                          to authenticated;
@@ -673,11 +738,10 @@ grant execute on function process_return(jsonb)                       to authent
 grant execute on function find_sales_for_return(text)                 to authenticated;
 grant execute on function submit_return(jsonb)                        to authenticated;
 grant execute on function add_stock(uuid, numeric, numeric, numeric)  to authenticated;
-grant execute on function record_loss(uuid, numeric, text, text, date) to authenticated;
+grant execute on function record_loss(uuid, numeric, text, text, date, boolean) to authenticated;
 grant execute on function delete_loss(uuid)                           to authenticated;
 grant execute on function delete_product(uuid)                        to authenticated;
-grant execute on function close_week(date)                            to authenticated;
-grant execute on function reopen_week(date)                           to authenticated;
+grant execute on function submit_exchange(jsonb)                      to authenticated;
 grant execute on function set_supplier_invoice_extras(text, numeric, text) to authenticated;
 grant execute on function set_supplier_phone(text, text)              to authenticated;
 
@@ -716,5 +780,5 @@ select
   to_regclass('public.product_sales')           is not null as product_sales_ok,
   to_regclass('public.sale_returns')            is not null as returns_ok,
   to_regclass('public.product_losses')          is not null as losses_ok,
-  to_regclass('public.worker_payroll')          is not null as payroll_ok,
+  to_regclass('public.worker_week_pay')         is not null as payroll_ok,
   to_regclass('public.worker_notes')            is not null as notes_ok;

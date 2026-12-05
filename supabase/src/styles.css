@@ -127,3 +127,13 @@ textarea { font: inherit; width: 100%; padding: 12px; border: 1px solid var(--li
 .order details summary { cursor: pointer; }
 
 .card hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+
+/* ===== إرجاع وتبديل + فلترة الدفع ===== */
+.panel input.qtyin, input.qtyin { width: 90px; }
+.panel .qty { display: flex; align-items: center; gap: 10px; }
+.panel .qty button { width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); }
+.panel .result { width: 100%; }
+input.chk { width: 22px; height: 22px; padding: 0; }
+.chips { display: flex; gap: 6px; overflow-x: auto; }
+.chips button { flex: 0 0 auto; padding: 8px 12px; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); white-space: nowrap; }
+.chips button.on { background: var(--brand); color: #fff; border-color: var(--brand); }
