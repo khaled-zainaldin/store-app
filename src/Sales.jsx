@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { enqueueSale, flushQueue, getQueue, loadProducts } from './lib/offline'
 
 const METHODS = [
@@ -8,7 +8,7 @@ const METHODS = [
   ['palpay', 'بال باي']
 ]
 
-export default function Sales({ onLogout, isAdmin = false }) {
+export default function Sales({ onLogout, isAdmin = false, active = true }) {
   const [products, setProducts] = useState([])
   const [q, setQ] = useState('')
   const [cart, setCart] = useState({})
@@ -38,6 +38,18 @@ export default function Sales({ onLogout, isAdmin = false }) {
     return () => { window.removeEventListener('online', up); window.removeEventListener('offline', down) }
   }, [])
 
+  // الصفحة تبقى شغالة مخفية، فنحدّث الكميات (بعد إرجاع/تبديل/شراء) كلما عدنا إليها أو رجع المتصفح للواجهة
+  const first = useRef(true)
+  useEffect(() => {
+    if (first.current) { first.current = false; return }
+    if (active) sync()
+  }, [active])
+  useEffect(() => {
+    const vis = () => { if (document.visibilityState === 'visible' && active) sync() }
+    document.addEventListener('visibilitychange', vis)
+    return () => document.removeEventListener('visibilitychange', vis)
+  }, [active])
+
   const results = useMemo(() => {
     const t = q.trim()
     if (!t) return []
@@ -56,7 +68,7 @@ export default function Sales({ onLogout, isAdmin = false }) {
 
   const add = p => {
     const have = stockOf(p), inCart = cart[p.id]?.qty || 0
-    if (have <= 0) return note(`«${p.name}» نفدت كميته، لا يمكن بيعه حتى يتم تجديد الكمية.`)
+    if (have <= 0) return note(isAdmin ? `«${p.name}» نفدت كميته، لا يمكن بيعه حتى يتم تجديد الكمية.` : `«${p.name}» غير متاح للبيع حالياً.`)
     if (inCart + 1 > have) return note(limitMsg(p, have))
     setCart(c => ({ ...c, [p.id]: c[p.id] ? { ...c[p.id], qty: c[p.id].qty + 1 } : { ...p, qty: 1 } }))
     setQ('')
@@ -102,9 +114,9 @@ export default function Sales({ onLogout, isAdmin = false }) {
 
       <input className="search" placeholder="ابحث بالكود أو اسم المنتج" value={q} onChange={e => setQ(e.target.value)} />
       {results.map(p => (
-        <button key={p.id} className="result" style={{ opacity: stockOf(p) <= 0 ? 0.5 : 1 }} onClick={() => add(p)}>
+        <button key={p.id} className="result" style={{ opacity: isAdmin && stockOf(p) <= 0 ? 0.5 : 1 }} onClick={() => add(p)}>
           <span>{p.name} <small>{p.code}</small></span>
-          <span>{p.price} ₪{Number.isFinite(stockOf(p)) && (stockOf(p) <= 0 ? ' · نفدت' : isAdmin ? ` · متوفر ${stockOf(p)}` : '')}</span>
+          <span>{p.price} ₪{isAdmin && Number.isFinite(stockOf(p)) && (stockOf(p) <= 0 ? ' · نفدت' : ` · متوفر ${stockOf(p)}`)}</span>
         </button>
       ))}
       {warn && <p className="error">{warn}</p>}

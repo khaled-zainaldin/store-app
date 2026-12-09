@@ -137,3 +137,8 @@ input.chk { width: 22px; height: 22px; padding: 0; }
 .chips { display: flex; gap: 6px; overflow-x: auto; }
 .chips button { flex: 0 0 auto; padding: 8px 12px; border: 1px solid var(--line); border-radius: 99px; background: var(--surface); white-space: nowrap; }
 .chips button.on { background: var(--brand); color: #fff; border-color: var(--brand); }
+
+.paybtn { display: flex; justify-content: space-between; align-items: center; width: 100%; padding: 10px 12px; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); text-align: start; }
+.paybtn small { color: var(--muted); }
+.paybtn.on { background: var(--brand); color: #fff; border-color: var(--brand); }
+.paybtn.on small { color: #dfe6f3; }

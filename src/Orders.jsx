@@ -121,7 +121,14 @@ export default function Orders() {
           <button key={k} className={pay === k ? 'on' : ''} onClick={() => setPay(k)}>{l} ({payStat(k).n})</button>
         ))}
       </div>
-      {pay !== 'all' && <p className="sub">فواتير {METHOD[pay]}: {payStat(pay).n} · مجموعها {payStat(pay).total.toFixed(2)} ₪</p>}
+      <section className="card"><h3>المبيعات حسب طريقة الدفع</h3>
+        {[['cash', 'نقداً'], ['bank_of_palestine', 'بنك فلسطين'], ['palpay', 'بال باي'], ['jawwal_pay', 'جوال بي']].map(([k, l]) => (
+          <button key={k} className={'paybtn' + (pay === k ? ' on' : '')} onClick={() => setPay(pay === k ? 'all' : k)}>
+            <span>{l} <small>({payStat(k).n} فاتورة)</small></span><b>{payStat(k).total.toFixed(2)} ₪</b>
+          </button>
+        ))}
+        <p className="sub">اضغط على طريقة الدفع لعرض فواتيرها فقط، واضغط عليها مرة ثانية للإلغاء. المجاميع بعد خصم المرتجعات للفترة المختارة.</p>
+      </section>
       {err && <p className="error">{err}</p>}
       {flash && <p className="notice">{flash}</p>}
       <div className="stats big">
@@ -153,7 +160,7 @@ export default function Orders() {
         {view === 'sales' && shown.filter(match).map(r => (
           <details key={r.id} className="order">
             <summary>
-              <span>{new Date(r.created_at).toLocaleDateString('ar')} · {r.customers?.name || 'زبون غير مسجل'}{r.customers?.phone ? ` · ${r.customers.phone}` : ''}{retTotal(r) > 0 && ' · فيها مرتجع'}{r.exchange_of && ' · تبديل'}</span>
+              <span>{new Date(r.created_at).toLocaleDateString('ar')} · {r.customers?.name || 'زبون غير مسجل'}{r.customers?.phone ? ` · ${r.customers.phone}` : ''} · {METHOD[r.payment_method] || r.payment_method}{retTotal(r) > 0 && ' · فيها مرتجع'}{r.exchange_of && ' · تبديل'}</span>
               <b>{netTotal(r).toFixed(2)} ₪</b>
             </summary>
             <p>الموظف: {r.profiles?.name || '—'} · الدفع: {METHOD[r.payment_method] || r.payment_method}</p>

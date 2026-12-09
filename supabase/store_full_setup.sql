@@ -160,6 +160,18 @@ create table if not exists worker_notes (
   created_at timestamptz not null default now()
 );
 
+-- سجل تعديلات راتب العامل (زيادة/نقصان). كل تعديل يسري من بداية أسبوع معيّن ولا يغيّر الأسابيع السابقة.
+-- الصف ذو التاريخ 2000-01-01 هو الراتب الأصلي قبل أول تعديل.
+create table if not exists worker_salary_history (
+  id uuid primary key default gen_random_uuid(),
+  worker_id uuid not null references workers(id) on delete cascade,
+  effective_from date not null,
+  weekly_salary numeric not null check (weekly_salary >= 0),
+  note text,
+  created_at timestamptz not null default now(),
+  unique (worker_id, effective_from)
+);
+
 -- متوسط التكلفة بعد كل فاتورة تاجر
 alter table supplier_invoice_items add column if not exists avg_cost_after numeric;
 
@@ -403,6 +415,53 @@ set search_path = public as $$
   select d - ((extract(dow from d)::int + 1) % 7)
 $$;
 
+-- يحدّث راتب العامل الحالي (workers.weekly_salary) من آخر تعديل ساري اليوم
+create or replace function refresh_worker_salary(p_worker uuid) returns void
+language sql security definer
+set search_path = public as $$
+  update workers set weekly_salary = coalesce(
+    (select h.weekly_salary from worker_salary_history h
+      where h.worker_id = p_worker and h.effective_from <= current_date
+      order by h.effective_from desc limit 1), weekly_salary)
+  where id = p_worker
+$$;
+
+-- تعديل راتب عامل (زيادة أو نقصان) ابتداءً من أسبوع معيّن
+create or replace function set_worker_salary(p_worker uuid, p_salary numeric, p_from date, p_note text default null)
+returns jsonb
+language plpgsql security definer
+set search_path = public as $$
+declare v_from date := week_start_of(p_from); v_old numeric;
+begin
+  if not is_admin() then raise exception 'غير مسموح'; end if;
+  if p_salary is null or p_salary < 0 then raise exception 'الراتب غير صحيح'; end if;
+  select weekly_salary into v_old from workers where id = p_worker for update;
+  if not found then raise exception 'العامل غير موجود'; end if;
+  if not exists (select 1 from worker_salary_history where worker_id = p_worker) then
+    insert into worker_salary_history(worker_id, effective_from, weekly_salary, note)
+    values (p_worker, date '2000-01-01', v_old, 'الراتب الأصلي');
+  end if;
+  insert into worker_salary_history(worker_id, effective_from, weekly_salary, note)
+  values (p_worker, v_from, p_salary, nullif(trim(coalesce(p_note, '')), ''))
+  on conflict (worker_id, effective_from) do update set weekly_salary = excluded.weekly_salary, note = excluded.note;
+  perform refresh_worker_salary(p_worker);
+  return jsonb_build_object('old', v_old, 'new', p_salary, 'effective_from', v_from);
+end $$;
+
+-- حذف تعديل راتب (لا يُحذف الراتب الأصلي)
+create or replace function delete_salary_change(p_id uuid) returns void
+language plpgsql security definer
+set search_path = public as $$
+declare r worker_salary_history%rowtype;
+begin
+  if not is_admin() then raise exception 'غير مسموح'; end if;
+  select * into r from worker_salary_history where id = p_id for update;
+  if not found then raise exception 'السجل غير موجود'; end if;
+  if r.effective_from = date '2000-01-01' then raise exception 'لا يمكن حذف الراتب الأصلي'; end if;
+  delete from worker_salary_history where id = p_id;
+  perform refresh_worker_salary(r.worker_id);
+end $$;
+
 -- مرتجع من صفحة المدير: يستخدم نفس دالة المرتجع (التي تقفل الفاتورة)
 create or replace function process_return(payload jsonb) returns void
 language plpgsql security definer
@@ -473,7 +532,7 @@ declare
   v_sale uuid := (payload->>'sale_id')::uuid;
   v_ret  sale_returns.id%type;
   it jsonb;
-  v_pid uuid; v_qty numeric; v_sold numeric; v_price numeric; v_cost numeric; v_done numeric;
+  v_pid uuid; v_qty numeric; v_sold numeric; v_price numeric; v_cost numeric; v_done numeric; v_use numeric;
   v_total numeric := 0;
 begin
   if auth.uid() is null then raise exception 'not authenticated'; end if;
@@ -504,11 +563,16 @@ begin
       raise exception 'الكمية المرتجعة أكبر من المتاح للإرجاع';
     end if;
 
-    insert into sale_return_items(return_id, product_id, qty, price, cost)
-    values (v_ret, v_pid, v_qty, v_price, v_cost);
+    -- السعر المتفق عليه للإرجاع (اختياري). وإلا يُرجَع بسعر البيع الأصلي
+    v_use := coalesce(nullif(it->>'price', '')::numeric, v_price);
+    if v_use < 0 then raise exception 'سعر الإرجاع غير صحيح'; end if;
 
+    insert into sale_return_items(return_id, product_id, qty, price, cost)
+    values (v_ret, v_pid, v_qty, v_use, v_cost);
+
+    -- القطع المرجعة تعود إلى المخزون
     update products set stock = stock + v_qty where id = v_pid;
-    v_total := v_total + v_qty * v_price;
+    v_total := v_total + v_qty * v_use;
   end loop;
 
   if v_total = 0 then raise exception 'اختر منتجاً واحداً على الأقل'; end if;
@@ -649,7 +713,11 @@ with first_day as (
            ) x), current_date) as d
   from workers w
 ), wk as (
-  select w.id as worker_id, w.name as worker_name, w.weekly_salary, w.active, w.stopped_at, g::date as week_start
+  select w.id as worker_id, w.name as worker_name,
+         coalesce((select h.weekly_salary from worker_salary_history h
+                    where h.worker_id = w.id and h.effective_from <= g::date
+                    order by h.effective_from desc limit 1), w.weekly_salary) as weekly_salary,
+         w.active, w.stopped_at, g::date as week_start
   from workers w
   join first_day f on f.worker_id = w.id
   cross join lateral generate_series(week_start_of(f.d), week_start_of(current_date), interval '7 days') g
@@ -696,7 +764,7 @@ begin
     'expenses','workers','attendance','advances','worker_bonuses',
     'supplier_invoices','supplier_invoice_items','supplier_payment_images',
     'sale_returns','sale_return_items',
-    'worker_notes','product_losses'
+    'worker_notes','worker_salary_history','product_losses'
   ] loop
     execute format('alter table %I enable row level security', t);
     execute format('drop policy if exists "admin all" on %I', t);
@@ -730,6 +798,9 @@ revoke all on function record_loss(uuid, numeric, text, text, date, boolean) fro
 revoke all on function delete_loss(uuid)                           from public, anon;
 revoke all on function delete_product(uuid)                        from public, anon;
 revoke all on function submit_exchange(jsonb)                      from public, anon;
+revoke all on function set_worker_salary(uuid, numeric, date, text) from public, anon;
+revoke all on function delete_salary_change(uuid)                  from public, anon;
+revoke all on function refresh_worker_salary(uuid)                 from public, anon, authenticated;
 revoke all on function set_supplier_invoice_extras(text, numeric, text) from public, anon;
 revoke all on function set_supplier_phone(text, text)              from public, anon;
 grant execute on function submit_sale(jsonb)                          to authenticated;
@@ -742,6 +813,8 @@ grant execute on function record_loss(uuid, numeric, text, text, date, boolean) 
 grant execute on function delete_loss(uuid)                           to authenticated;
 grant execute on function delete_product(uuid)                        to authenticated;
 grant execute on function submit_exchange(jsonb)                      to authenticated;
+grant execute on function set_worker_salary(uuid, numeric, date, text) to authenticated;
+grant execute on function delete_salary_change(uuid)                  to authenticated;
 grant execute on function set_supplier_invoice_extras(text, numeric, text) to authenticated;
 grant execute on function set_supplier_phone(text, text)              to authenticated;
 

@@ -13,6 +13,10 @@ export default function Workers() {
   const [adv, setAdv] = useState([])
   const [bon, setBon] = useState([])
   const [notes, setNotes] = useState([])
+  const [hist, setHist] = useState([])
+  const [newSal, setNewSal] = useState({})
+  const [effSel, setEffSel] = useState({})
+  const [salNote, setSalNote] = useState({})
   const [setupErr, setSetupErr] = useState(false)
   const [msg, setMsg] = useState({ type: '', text: '' })
   const [showStopped, setShowStopped] = useState(false)
@@ -27,16 +31,17 @@ export default function Workers() {
   const weekDone = fmt(new Date()) > to // انتهى الأسبوع (من يوم الجمعة)
 
   async function load() {
-    const [w, a, d, b, n] = await Promise.all([
+    const [w, a, d, b, n, h] = await Promise.all([
       supabase.from('workers').select('*').order('name'),
       supabase.from('attendance').select('*').gte('day', from).lte('day', to),
       supabase.from('advances').select('*').gte('day', from).lte('day', to).order('day'),
       supabase.from('worker_bonuses').select('*').gte('day', from).lte('day', to).order('day'),
-      supabase.from('worker_notes').select('*').order('created_at', { ascending: false }).limit(300)
+      supabase.from('worker_notes').select('*').order('created_at', { ascending: false }).limit(300),
+      supabase.from('worker_salary_history').select('*').order('effective_from', { ascending: false })
     ])
     setWorkers(w.data || []); setAtt(a.data || []); setAdv(d.data || [])
-    setBon(b.data || []); setNotes(n.data || [])
-    setSetupErr(!!(w.error || b.error || n.error))
+    setBon(b.data || []); setNotes(n.data || []); setHist(h.data || [])
+    setSetupErr(!!(w.error || b.error || n.error || h.error))
   }
   useEffect(() => { load() }, [from])
 
@@ -47,14 +52,22 @@ export default function Workers() {
   const counts = w => w.active !== false || (w.stopped_at && to < w.stopped_at)
   const visible = workers.filter(w => counts(w) || showStopped)
 
+  // الراتب الساري في الأسبوع المعروض (حسب سجل التعديلات)، وإلا الراتب الحالي
+  const salaryOf = w => {
+    const r = hist.filter(h => h.worker_id === w.id && h.effective_from <= from)
+      .sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0]
+    return Number(r ? r.weekly_salary : w.weekly_salary)
+  }
+
   const calc = w => {
     const absent = att.filter(a => a.worker_id === w.id && a.status === 'absent').length
     const present = att.filter(a => a.worker_id === w.id && a.status === 'present').length
-    const daily = Number(w.weekly_salary) / 6
+    const salary = salaryOf(w)
+    const daily = salary / 6
     const advTotal = adv.filter(a => a.worker_id === w.id).reduce((s, a) => s + Number(a.amount), 0)
     const bonTotal = bon.filter(b => b.worker_id === w.id).reduce((s, b) => s + Number(b.amount), 0)
     const ded = absent * daily
-    const earned = Number(w.weekly_salary) - ded + bonTotal // المستحق: هو الذي يُخصم من الأرباح
+    const earned = salary - ded + bonTotal // المستحق: هو الذي يُخصم من الأرباح
     return { absent, present, ded, advTotal, bonTotal, earned, net: earned - advTotal }
   }
   const weekEarned = visible.filter(counts).reduce((s, w) => s + calc(w).earned, 0)
@@ -110,6 +123,27 @@ export default function Workers() {
     await supabase.from('worker_notes').delete().eq('id', id); load()
   }
 
+  async function saveSalary(w) {
+    const raw = newSal[w.id]
+    if (raw === undefined || raw === '' || !(Number(raw) >= 0)) return say('error', 'اكتب الراتب الجديد.')
+    const v = Number(raw), cur = salaryOf(w)
+    if (v === cur) return say('error', 'الراتب الجديد مثل الحالي.')
+    const eff = effSel[w.id] === 'next' ? fmt(addDays(start, 7)) : from
+    const past = eff < fmt(weekStart(new Date()))
+    if (!confirm(`تعديل راتب «${w.name}» من ${m2(cur)} إلى ${m2(v)} (${v > cur ? 'زيادة' : 'نقصان'} ${m2(Math.abs(v - cur))} ₪ أسبوعياً).\nيسري من الأسبوع الذي يبدأ ${eff}.` +
+      (past ? '\n\nتنبيه: هذا أسبوع سابق، وسيتغيّر حساب الرواتب المنتهية من هذا التاريخ فصاعداً.' : '\n\nالأسابيع السابقة لا تتأثر.') + '\n\nمتابعة؟')) return
+    const { error } = await supabase.rpc('set_worker_salary', { p_worker: w.id, p_salary: v, p_from: eff, p_note: (salNote[w.id] || '').trim() || null })
+    if (error) return say('error', `تعذر تعديل الراتب: ${error.message || ''} (تأكد من تشغيل ملف store_full_setup.sql)`)
+    setNewSal({ ...newSal, [w.id]: '' }); setSalNote({ ...salNote, [w.id]: '' })
+    say('ok', `تم تعديل راتب ${w.name} إلى ${m2(v)} ₪ ابتداءً من ${eff}`); load()
+  }
+  async function delSalary(h) {
+    if (!confirm('حذف هذا التعديل؟ سيرجع الراتب إلى ما قبله ويتغيّر حساب الأسابيع من تاريخه.')) return
+    const { error } = await supabase.rpc('delete_salary_change', { p_id: h.id })
+    if (error) return say('error', error.message || 'تعذر الحذف.')
+    load()
+  }
+
   async function stopWorker(w) {
     if (!confirm(`تحذير: سيتم إيقاف العامل «${w.name}» ويختفي من القائمة.\nلن يُحتسب راتبه من هذا الأسبوع فما بعد، وتبقى الأسابيع المنتهية قبل اليوم محسوبة في الأرباح.\nسجلاته (الحضور والسلف والبونص) تبقى محفوظة، ويمكنك إعادة تفعيله لاحقاً.\n\nهل أنت متأكد؟`)) return
     const { error } = await supabase.from('workers').update({ active: false, stopped_at: fmt(new Date()) }).eq('id', w.id)
@@ -155,7 +189,7 @@ export default function Workers() {
           <section key={w.id} className={'cart worker' + (isStopped ? ' stopped' : '')}>
             <div className="row2">
               <b>{w.name} {isStopped && <small className="sub">{counts(w) ? '(موقوف)' : '(موقوف — لا يُحتسب راتبه)'}</small>}</b>
-              <small>راتب أسبوعي {m2(w.weekly_salary)}</small>
+              <small>راتب أسبوعي {m2(salaryOf(w))}</small>
             </div>
 
             <div className="row2">
@@ -164,6 +198,34 @@ export default function Workers() {
               <button className="primary" onClick={() => savePhone(w)}>حفظ الرقم</button>
             </div>
             {w.phone && <p className="adv"><a href={`tel:${w.phone}`}>اتصال بالعامل: {w.phone}</a></p>}
+
+            <details>
+              <summary>تعديل الراتب (زيادة / نقصان)</summary>
+              <div className="panel">
+                <small className="sub">الراتب الأسبوعي الحالي في هذا الأسبوع: {m2(salaryOf(w))} ₪</small>
+                <input type="number" min="0" step="0.01" placeholder="الراتب الأسبوعي الجديد" value={newSal[w.id] ?? ''}
+                  onChange={e => setNewSal({ ...newSal, [w.id]: e.target.value })} />
+                {newSal[w.id] !== undefined && newSal[w.id] !== '' && Number(newSal[w.id]) !== salaryOf(w) && (
+                  <small className={Number(newSal[w.id]) > salaryOf(w) ? 'pos' : 'neg'}>
+                    {Number(newSal[w.id]) > salaryOf(w) ? 'زيادة' : 'نقصان'} {m2(Math.abs(Number(newSal[w.id]) - salaryOf(w)))} ₪ أسبوعياً
+                  </small>
+                )}
+                <label><small className="sub">يسري من</small>
+                  <select value={effSel[w.id] || 'cur'} onChange={e => setEffSel({ ...effSel, [w.id]: e.target.value })}>
+                    <option value="cur">الأسبوع المعروض ({from})</option>
+                    <option value="next">الأسبوع التالي ({fmt(addDays(start, 7))})</option>
+                  </select></label>
+                <input placeholder="ملاحظة (اختياري)" value={salNote[w.id] || ''} onChange={e => setSalNote({ ...salNote, [w.id]: e.target.value })} />
+                <button className="primary" onClick={() => saveSalary(w)}>حفظ الراتب الجديد</button>
+                {hist.filter(h => h.worker_id === w.id).map(h => (
+                  <p key={h.id} className="adv">
+                    {h.effective_from === '2000-01-01' ? 'الراتب الأصلي' : `يسري من ${h.effective_from}`}: {m2(h.weekly_salary)}{h.note && h.effective_from !== '2000-01-01' ? ` — ${h.note}` : ''}
+                    {h.effective_from !== '2000-01-01' && <> <button className="link" onClick={() => delSalary(h)}>حذف</button></>}
+                  </p>
+                ))}
+                <small className="sub">التعديل لا يغيّر الأسابيع السابقة، إلا إذا اخترت أسبوعاً سابقاً.</small>
+              </div>
+            </details>
 
             <div className="week">
               {days.map(d => {
@@ -187,7 +249,7 @@ export default function Workers() {
             {myBon.map(b => <p key={b.id} className="adv pos">بونص {b.day}: +{m2(b.amount)} <button className="link" onClick={() => delBonus(b.id)}>حذف</button></p>)}
 
             <div className="stats">
-              <div><small>الراتب الأسبوعي</small><b>{m2(w.weekly_salary)}</b></div>
+              <div><small>الراتب الأسبوعي</small><b>{m2(salaryOf(w))}</b></div>
               <div><small>حضور / غياب</small><b>{v.present} / {v.absent}</b></div>
               <div><small>خصم الغياب</small><b>{m2(v.ded)}</b></div>
               <div><small>السلف</small><b>{m2(v.advTotal)}</b></div>

@@ -49,7 +49,7 @@ export default function App() {
           <button className={sellerTab === 'ret' ? 'on' : ''} onClick={() => setSellerTab('ret')}>إرجاع / تبديل</button>
         </nav>
         {/* صفحة البيع تبقى شغالة (مخفية) حتى لا تضيع الفاتورة المفتوحة عند التنقل */}
-        <div hidden={sellerTab !== 'sell'}><Sales onLogout={logout} /></div>
+        <div hidden={sellerTab !== 'sell'}><Sales onLogout={logout} active={sellerTab === 'sell'} /></div>
         {sellerTab === 'ret' && <Returns onLogout={logout} />}
       </>
     )
@@ -63,7 +63,7 @@ export default function App() {
         ))}
       </nav>
       {/* صفحة البيع تبقى شغالة (مخفية) حتى لا تضيع الفاتورة المفتوحة عند التنقل */}
-      <div hidden={tab !== 'sell'}><Sales onLogout={logout} isAdmin /></div>
+      <div hidden={tab !== 'sell'}><Sales onLogout={logout} isAdmin active={tab === 'sell'} /></div>
       {tab === 'dash' && <Dashboard />}
       {tab === 'exp' && <Expenses />}
       {tab === 'rep' && <ExpenseReport />}

@@ -10,6 +10,7 @@ const money = v => num(v).toFixed(2)
 // lines: [{ product_id, name, price, left }]  حيث left = الكمية المتاحة للإرجاع
 export default function ReturnPanel({ saleId, lines, isAdmin = false, onDone }) {
   const [qty, setQty] = useState({})
+  const [rprice, setRprice] = useState({}) // سعر الإرجاع المتفق عليه لكل صنف (فارغ = سعر البيع الأصلي)
   const [note, setNote] = useState('')
   const [exch, setExch] = useState(false)
   const [method, setMethod] = useState('cash')
@@ -29,15 +30,16 @@ export default function ReturnPanel({ saleId, lines, isAdmin = false, onDone }) 
   const results = !t || !products ? [] : products.filter(p =>
     p.code.toLowerCase() === t || p.name.toLowerCase().includes(t) || p.code.toLowerCase().includes(t)).slice(0, 6)
 
-  const retItems = lines.map(i => ({ product_id: i.product_id, qty: num(qty[i.product_id]) })).filter(i => i.qty > 0)
-  const refund = lines.reduce((s, i) => s + num(qty[i.product_id]) * num(i.price), 0)
+  const priceOf = i => (rprice[i.product_id] === undefined || rprice[i.product_id] === '' ? num(i.price) : num(rprice[i.product_id]))
+  const retItems = lines.map(i => ({ product_id: i.product_id, qty: num(qty[i.product_id]), price: priceOf(i) })).filter(i => i.qty > 0)
+  const refund = lines.reduce((s, i) => s + num(qty[i.product_id]) * priceOf(i), 0)
   const newList = Object.values(cart)
   const newTotal = newList.reduce((s, i) => s + num(i.qty) * num(i.price), 0)
   const diff = newTotal - refund
 
   const addNew = p => {
     const have = num(p.stock), inCart = cart[p.id]?.qty || 0
-    if (have <= 0) return setErr(`«${p.name}» نفدت كميته، لا يمكن تبديله حتى يتم تجديد الكمية.`)
+    if (have <= 0) return setErr(isAdmin ? `«${p.name}» نفدت كميته، لا يمكن تبديله حتى يتم تجديد الكمية.` : `«${p.name}» غير متاح للتبديل حالياً.`)
     if (inCart + 1 > have) return setErr(isAdmin ? `المتوفر من «${p.name}» ${have} فقط.` : `الكمية المطلوبة من «${p.name}» أكبر من المتوفر.`)
     setErr(''); setQ('')
     setCart(c => ({ ...c, [p.id]: c[p.id] ? { ...c[p.id], qty: c[p.id].qty + 1 } : { id: p.id, name: p.name, price: p.price, stock: have, qty: 1 } }))
@@ -79,11 +81,14 @@ export default function ReturnPanel({ saleId, lines, isAdmin = false, onDone }) 
     <div className="panel">
       <b>الأصناف المرتجعة</b>
       {lines.map(i => (
-        <label key={i.product_id} className="row2">
-          <span>{i.name} (المتاح للإرجاع {i.left} بسعر {money(i.price)})</span>
-          <input className="qtyin" type="number" min="0" max={i.left} step="any" placeholder="0" value={qty[i.product_id] || ''}
-            onChange={e => setQty({ ...qty, [i.product_id]: Math.min(i.left, Math.max(0, Number(e.target.value))) || '' })} />
-        </label>
+        <div key={i.product_id} className="duo">
+          <label><small>{i.name} — المتاح للإرجاع {i.left}</small>
+            <input type="number" min="0" max={i.left} step="any" placeholder="الكمية" value={qty[i.product_id] || ''}
+              onChange={e => setQty({ ...qty, [i.product_id]: Math.min(i.left, Math.max(0, Number(e.target.value))) || '' })} /></label>
+          <label><small>سعر الإرجاع المتفق عليه (الأصلي {money(i.price)})</small>
+            <input type="number" min="0" step="0.01" placeholder={money(i.price)} value={rprice[i.product_id] ?? ''}
+              onChange={e => setRprice({ ...rprice, [i.product_id]: e.target.value })} /></label>
+        </div>
       ))}
       <input placeholder="سبب الإرجاع (اختياري)" value={note} onChange={e => setNote(e.target.value)} />
       <div className="row2"><span>قيمة المرتجع</span><b>{money(refund)} ₪</b></div>
@@ -94,12 +99,12 @@ export default function ReturnPanel({ saleId, lines, isAdmin = false, onDone }) 
       </label>
 
       {exch && <>
-        <b>المنتجات البديلة</b>
+        <b>المنتجات البديلة (عدّل السعر إن اتفقتما على سعر مختلف)</b>
         <input placeholder={products ? 'ابحث بالكود أو اسم المنتج' : 'جارٍ تحميل المنتجات…'} value={q} onChange={e => setQ(e.target.value)} />
         {results.map(p => (
-          <button key={p.id} type="button" className="result" style={{ opacity: num(p.stock) <= 0 ? 0.5 : 1 }} onClick={() => addNew(p)}>
+          <button key={p.id} type="button" className="result" style={{ opacity: isAdmin && num(p.stock) <= 0 ? 0.5 : 1 }} onClick={() => addNew(p)}>
             <span>{p.name} <small>{p.code}</small></span>
-            <span>{money(p.price)} ₪{num(p.stock) <= 0 ? ' · نفدت' : isAdmin ? ` · متوفر ${num(p.stock)}` : ''}</span>
+            <span>{money(p.price)} ₪{isAdmin ? (num(p.stock) <= 0 ? ' · نفدت' : ` · متوفر ${num(p.stock)}`) : ''}</span>
           </button>
         ))}
         {newList.map(i => (
@@ -110,7 +115,7 @@ export default function ReturnPanel({ saleId, lines, isAdmin = false, onDone }) 
               <b>{i.qty}</b>
               <button type="button" onClick={() => setNewQty(i.id, i.qty + 1)}>+</button>
             </div>
-            <input className="qtyin" type="number" min="0" step="0.01" aria-label="سعر البيع" value={i.price} onChange={e => setNewPrice(i.id, e.target.value)} />
+            <input className="qtyin" type="number" min="0" step="0.01" aria-label="السعر المتفق عليه" title="السعر المتفق عليه" value={i.price} onChange={e => setNewPrice(i.id, e.target.value)} />
           </div>
         ))}
         <label><small className="sub">طريقة الدفع للمنتجات الجديدة</small>
